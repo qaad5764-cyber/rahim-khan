@@ -3,6 +3,7 @@ import { ArrowRight, Eye, EyeOff, KeyRound, Moon, Sun } from 'lucide-react';
 import { api } from '../lib/api';
 import type { AuthSession } from '../types/social';
 import { BrandLogo, SafeImage } from './BrandAndMedia';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface AuthScreenProps {
   onSuccess: (session: AuthSession) => void;
@@ -93,15 +94,18 @@ export function AuthScreen({ onSuccess, isDark, onToggleTheme }: AuthScreenProps
           <BrandLogo size={34} />
           <span className="font-display text-lg font-bold tracking-tight">RAHIM ULLAH KHAN</span>
         </div>
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          aria-label="Toggle Light or Dark theme"
-          className="min-h-[44px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm font-medium flex items-center gap-2 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
-        >
-          {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-          <span>{isDark ? 'Light' : 'Dark'}</span>
-        </button>
+        <div className="flex items-center gap-2.5 shrink-0">
+          <PWAInstallButton />
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            aria-label="Toggle Light or Dark theme"
+            className="min-h-[44px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm font-medium flex items-center gap-2 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+          >
+            {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            <span>{isDark ? 'Light' : 'Dark'}</span>
+          </button>
+        </div>
       </header>
 
       <main className="flex-1 w-full max-w-6xl mx-auto px-6 py-6 grid grid-cols-1 lg:grid-cols-12 gap-10 items-stretch">

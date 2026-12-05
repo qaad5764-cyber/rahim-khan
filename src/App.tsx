@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Bell,
   Check,
-  Code2,
   Copy,
   Home,
   LogOut,
@@ -20,8 +19,8 @@ import {
 import { AuthScreen } from './components/AuthScreen';
 import { BrandLogo, SafeImage } from './components/BrandAndMedia';
 import { FeedView } from './components/FeedView';
-import { FlutterGuideView } from './components/FlutterGuideView';
 import { MessagesView } from './components/MessagesView';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import {
   ActiveCallModal,
   CallsHistoryView,
@@ -55,8 +54,7 @@ type ActiveTab =
   | 'calls'
   | 'notifications'
   | 'profile'
-  | 'admin'
-  | 'flutter';
+  | 'admin';
 
 export default function App() {
   const [isDark, setIsDark] = useState<boolean>(() => {
@@ -285,8 +283,7 @@ export default function App() {
     (r) => r.toUserId === currentUser.id && r.status === 'pending'
   ).length;
 
-  const isWideWorkspace =
-    activeTab === 'messages' || activeTab === 'admin' || activeTab === 'flutter';
+  const isWideWorkspace = activeTab === 'messages' || activeTab === 'admin';
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 pb-20 lg:pb-10">
@@ -398,8 +395,9 @@ export default function App() {
                   icon: Bell,
                 },
                 { id: 'profile', label: 'My Profile', icon: User },
-                { id: 'admin', label: 'Admin Dashboard', icon: Shield },
-                { id: 'flutter', label: 'Flutter & SQL Database', icon: Code2 },
+                ...(currentUser.role === 'admin'
+                  ? ([{ id: 'admin', label: 'Admin Dashboard', icon: Shield }] as const)
+                  : []),
               ] as { id: ActiveTab; label: string; icon: React.ComponentType<{ className?: string }> }[]
             ).map((nav) => {
               const Icon = nav.icon;
@@ -448,8 +446,7 @@ export default function App() {
             [
               { id: 'calls', label: 'Calls' },
               { id: 'notifications', label: unreadNotifs > 0 ? `Alerts (${unreadNotifs})` : 'Alerts' },
-              { id: 'admin', label: 'Admin' },
-              { id: 'flutter', label: 'SQL & Code' },
+              ...(currentUser.role === 'admin' ? ([{ id: 'admin', label: 'Admin' }] as const) : []),
             ] as { id: ActiveTab; label: string }[]
           ).map((item) => (
             <button
@@ -465,6 +462,7 @@ export default function App() {
               {item.label}
             </button>
           ))}
+          <PWAInstallButton compact />
           <button
             type="button"
             onClick={() => setIsDark((v) => !v)}
@@ -541,14 +539,13 @@ export default function App() {
               onNotify={showToast}
             />
           )}
-          {activeTab === 'admin' && (
+          {activeTab === 'admin' && currentUser.role === 'admin' && (
             <AdminDashboardView
               currentUser={currentUser}
               onRefresh={refreshAll}
               onNotify={showToast}
             />
           )}
-          {activeTab === 'flutter' && <FlutterGuideView />}
         </section>
 
         {/* Right Community Activity Rail */}
@@ -622,18 +619,21 @@ export default function App() {
               </div>
             </div>
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-2.5">
-              <h2 className="font-display text-sm font-bold">Share With Friends</h2>
+              <h2 className="font-display text-sm font-bold">Install &amp; Share App</h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                Apne doston ko invite karein taake woh bhi account bana kar chat, shorts aur calls use karein.
+                Apne phone par app ka logo install karein ya doston ko invite karein.
               </p>
-              <button
-                type="button"
-                onClick={handleShareApp}
-                className="w-full min-h-[38px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-teal-700 hover:text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
-              >
-                <Share2 className="w-3.5 h-3.5" />
-                <span>Copy App Link</span>
-              </button>
+              <div className="flex flex-col gap-2">
+                <PWAInstallButton />
+                <button
+                  type="button"
+                  onClick={handleShareApp}
+                  className="w-full min-h-[38px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-teal-700 hover:text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>Copy App Link</span>
+                </button>
+              </div>
             </div>
           </aside>
         )}
@@ -747,6 +747,8 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <OfflineIndicator />
 
       {toast && (
         <div className="fixed bottom-20 lg:bottom-6 right-4 sm:right-6 z-50 bg-slate-900 dark:bg-white text-white dark:text-slate-900 px-4 py-2.5 rounded-xl shadow-lg text-xs font-semibold">

@@ -16,6 +16,7 @@ import type {
   UserProfile,
 } from '../types/social';
 import { SafeImage } from './BrandAndMedia';
+import { FlutterGuideView } from './FlutterGuideView';
 
 interface ProfileViewProps {
   currentUser: UserProfile;
@@ -322,6 +323,7 @@ export function AdminDashboardView({
     reports: ReportItem[];
     posts: PostItem[];
   } | null>(null);
+  const [adminSubTab, setAdminSubTab] = useState<'moderation' | 'database'>('moderation');
   const [error, setError] = useState('');
 
   async function loadAdmin() {
@@ -367,7 +369,41 @@ export function AdminDashboardView({
 
   return (
     <div className="space-y-6">
-      <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
+          <button
+            type="button"
+            onClick={() => setAdminSubTab('moderation')}
+            className={`min-h-[36px] px-3.5 rounded-lg text-xs font-semibold transition-colors ${
+              adminSubTab === 'moderation'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            Moderation &amp; Users
+          </button>
+          <button
+            type="button"
+            onClick={() => setAdminSubTab('database')}
+            className={`min-h-[36px] px-3.5 rounded-lg text-xs font-semibold transition-colors ${
+              adminSubTab === 'database'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            SQL Backup &amp; Flutter Code
+          </button>
+        </div>
+        <span className="text-xs text-slate-500 dark:text-slate-400 px-2">
+          Admin Only
+        </span>
+      </div>
+
+      {adminSubTab === 'database' ? (
+        <FlutterGuideView />
+      ) : (
+        <>
+          <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         {[
           { label: 'Total Users', value: data.analytics.totalUsers },
           { label: 'Active Accounts', value: data.analytics.activeUsers },
@@ -485,6 +521,8 @@ export function AdminDashboardView({
           </table>
         </div>
       </section>
+        </>
+      )}
     </div>
   );
 }
