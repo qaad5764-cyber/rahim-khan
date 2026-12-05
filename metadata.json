@@ -1,0 +1,6 @@
+{
+  "name": "RAHIM ULLAH KHAN",
+  "description": "Modern social media platform with real-time messaging, stories, short videos, WebRTC calling, moderation tools, and an interactive Part 1 Flutter & Firebase A-to-Z developer guide in Roman Urdu.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
