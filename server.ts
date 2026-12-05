@@ -40,8 +40,26 @@ interface DatabaseSchema {
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const DB_FILE = path.join(DATA_DIR, 'rahim_social_db.json');
+const SECRET_FILE = path.join(DATA_DIR, '.session_secret');
 const PORT = Number(process.env.PORT || 3000);
-const TOKEN_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+
+function resolveTokenSecret(): string {
+  if (process.env.SESSION_SECRET) return process.env.SESSION_SECRET;
+  try {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    if (fs.existsSync(SECRET_FILE)) {
+      const existing = fs.readFileSync(SECRET_FILE, 'utf8').trim();
+      if (existing.length >= 32) return existing;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(SECRET_FILE, generated, { encoding: 'utf8', mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+
+const TOKEN_SECRET = resolveTokenSecret();
 
 const sseClients = new Map<string, Set<Response>>();
 
@@ -581,7 +599,7 @@ async function startServer() {
       res.status(400).json({ error: 'Valid media file required.' });
       return;
     }
-    const match = dataUrl.match(/^data:([a-zA-Z0-9/+.-]+);base64,(.+)$/);
+    const match = dataUrl.match(/^data:([^;,]+)(?:;[^,]*)?;base64,(.+)$/);
     if (!match) {
       res.status(400).json({ error: 'Unsupported media encoding.' });
       return;
@@ -596,8 +614,13 @@ async function startServer() {
       'video/mp4': 'mp4',
       'video/webm': 'webm',
       'video/quicktime': 'mov',
+      'audio/webm': 'webm',
+      'audio/ogg': 'ogg',
+      'audio/mp4': 'm4a',
+      'audio/mpeg': 'mp3',
+      'audio/wav': 'wav',
     };
-    const ext = extMap[mime];
+    const ext = extMap[mime.split(';')[0].trim()];
     if (!ext) {
       res.status(400).json({ error: 'Unsupported file format. Use JPG, PNG, WEBP, GIF, MP4, or WEBM.' });
       return;
@@ -646,6 +669,17 @@ async function startServer() {
       payload,
     });
     res.json({ delivered: true });
+  });
+
+  // Public live community metrics (non-sensitive counts only)
+  app.get('/api/public/stats', (_req, res) => {
+    const now = Date.now();
+    res.json({
+      usersCount: db.users.filter((u) => !u.suspended).length,
+      postsCount: db.posts.filter((p) => p.visibility === 'public').length,
+      shortsCount: db.shorts.length,
+      storiesCount: db.stories.filter((s) => s.expiresAt > now).length,
+    });
   });
 
   // Auth: Register
@@ -1114,6 +1148,198 @@ async function startServer() {
     res.json({ post });
   });
 
+  app.post('/api/posts/:id/save', requireAuth, (req: AuthedRequest, res) => {
+    const me = req.currentUser!;
+    const post = db.posts.find((p) => p.id === req.params.id);
+    if (!post) {
+      res.status(404).json({ error: 'Post not found.' });
+      return;
+    }
+    if (!Array.isArray(me.savedPosts)) me.savedPosts = [];
+    const exists = me.savedPosts.includes(post.id);
+    if (exists) {
+      me.savedPosts = me.savedPosts.filter((id) => id !== post.id);
+    } else {
+      me.savedPosts.push(post.id);
+    }
+    saveDb();
+    res.json({ saved: !exists, me: sanitizeUser(me) });
+  });
+
+  app.get('/api/sql-schema', requireAuth, (_req, res) => {
+    const schemaPath = path.resolve(process.cwd(), 'database', 'rahim_ullah_khan_mysql.sql');
+    if (!fs.existsSync(schemaPath)) {
+      res.status(404).json({ error: 'SQL schema file not found.' });
+      return;
+    }
+    res.json({ filename: 'rahim_ullah_khan_mysql.sql', sql: fs.readFileSync(schemaPath, 'utf8') });
+  });
+
+  app.get('/api/sql-export', requireAuth, (req: AuthedRequest, res) => {
+    const me = req.currentUser!;
+    const isAdmin = me.role === 'admin';
+    const schemaPath = path.resolve(process.cwd(), 'database', 'rahim_ullah_khan_mysql.sql');
+    if (!fs.existsSync(schemaPath)) {
+      res.status(404).json({ error: 'SQL schema file not found.' });
+      return;
+    }
+
+    const sqlStr = (val: unknown, maxLen?: number): string => {
+      if (val === null || val === undefined) return 'NULL';
+      let s = String(val);
+      if (maxLen && s.length > maxLen) s = s.slice(0, maxLen);
+      return `'${s
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'")
+        .replace(/\r/g, '\\r')
+        .replace(/\n/g, '\\n')
+        .replace(/\0/g, '')}'`;
+    };
+
+    const sqlTs = (ms?: number): string => {
+      const d = new Date(ms || Date.now());
+      return `'${d.toISOString().slice(0, 19).replace('T', ' ')}'`;
+    };
+
+    const lines: string[] = [
+      fs.readFileSync(schemaPath, 'utf8').trimEnd(),
+      '',
+      '-- ============================================================================',
+      `-- LIVE DATA EXPORT (${new Date().toISOString()})`,
+      '-- ============================================================================',
+      'USE rahim_ullah_khan;',
+      'SET FOREIGN_KEY_CHECKS = 0;',
+      '',
+    ];
+
+    // Users (never export raw password hashes or reset codes)
+    for (const u of db.users) {
+      lines.push(
+        `INSERT IGNORE INTO users (id, name, username, email, password_hash, avatar_url, cover_url, bio, location, role, suspended, profile_visibility, allow_calls_from, show_online_status, created_at) VALUES (${sqlStr(u.id, 64)}, ${sqlStr(u.name, 80)}, ${sqlStr(u.username, 40)}, ${sqlStr(u.email, 160)}, '[PROTECTED_HASH]', ${sqlStr(u.avatarUrl || null, 512)}, ${sqlStr(u.coverUrl || null, 512)}, ${sqlStr(u.bio || '', 300)}, ${sqlStr(u.location || '', 100)}, ${sqlStr(u.role)}, ${u.suspended ? 1 : 0}, ${sqlStr(u.privacy?.profileVisibility || 'public')}, ${sqlStr(u.privacy?.allowCallsFrom || 'everyone')}, ${u.privacy?.showOnlineStatus !== false ? 1 : 0}, ${sqlTs(u.createdAt)});`
+      );
+    }
+
+    // Follows & Saved Posts
+    for (const u of db.users) {
+      for (const targetId of u.following) {
+        lines.push(
+          `INSERT IGNORE INTO follows (follower_id, following_id) VALUES (${sqlStr(u.id, 64)}, ${sqlStr(targetId, 64)});`
+        );
+      }
+      if (Array.isArray(u.savedPosts) && (isAdmin || u.id === me.id)) {
+        for (const postId of u.savedPosts) {
+          lines.push(
+            `INSERT IGNORE INTO saved_posts (user_id, post_id) VALUES (${sqlStr(u.id, 64)}, ${sqlStr(postId, 64)});`
+          );
+        }
+      }
+    }
+
+    // Friend Requests (admin gets all, user gets own)
+    const exportRequests = isAdmin
+      ? db.friendRequests
+      : db.friendRequests.filter((r) => r.fromUserId === me.id || r.toUserId === me.id);
+    for (const fr of exportRequests) {
+      lines.push(
+        `INSERT IGNORE INTO friend_requests (id, from_user_id, to_user_id, status, created_at) VALUES (${sqlStr(fr.id, 64)}, ${sqlStr(fr.fromUserId, 64)}, ${sqlStr(fr.toUserId, 64)}, ${sqlStr(fr.status)}, ${sqlTs(fr.createdAt)});`
+      );
+    }
+
+    // Posts, Likes, Comments
+    const exportPosts = db.posts.filter(
+      (p) => isAdmin || p.visibility === 'public' || p.authorId === me.id
+    );
+    for (const p of exportPosts) {
+      lines.push(
+        `INSERT IGNORE INTO posts (id, author_id, content, media_url, media_type, visibility, shares_count, created_at) VALUES (${sqlStr(p.id, 64)}, ${sqlStr(p.authorId, 64)}, ${sqlStr(p.content)}, ${sqlStr(p.mediaUrl || null, 512)}, ${sqlStr(p.mediaType || null)}, ${sqlStr(p.visibility)}, ${Number(p.shares) || 0}, ${sqlTs(p.createdAt)});`
+      );
+      for (const uid of p.likes) {
+        lines.push(
+          `INSERT IGNORE INTO post_likes (post_id, user_id) VALUES (${sqlStr(p.id, 64)}, ${sqlStr(uid, 64)});`
+        );
+      }
+      for (const c of p.comments) {
+        lines.push(
+          `INSERT IGNORE INTO post_comments (id, post_id, author_id, comment_text, created_at) VALUES (${sqlStr(c.id, 64)}, ${sqlStr(p.id, 64)}, ${sqlStr(c.authorId, 64)}, ${sqlStr(c.text, 600)}, ${sqlTs(c.createdAt)});`
+        );
+      }
+    }
+
+    // Stories
+    for (const s of db.stories) {
+      lines.push(
+        `INSERT IGNORE INTO stories (id, author_id, image_url, caption, expires_at, created_at) VALUES (${sqlStr(s.id, 64)}, ${sqlStr(s.authorId, 64)}, ${sqlStr(s.imageUrl, 512)}, ${sqlStr(s.caption || '', 200)}, ${sqlTs(s.expiresAt)}, ${sqlTs(s.createdAt)});`
+      );
+    }
+
+    // Short Videos
+    for (const v of db.shorts) {
+      lines.push(
+        `INSERT IGNORE INTO short_videos (id, author_id, title, video_url, poster_url, duration_sec, created_at) VALUES (${sqlStr(v.id, 64)}, ${sqlStr(v.authorId, 64)}, ${sqlStr(v.title, 160)}, ${sqlStr(v.videoUrl || null, 512)}, ${sqlStr(v.posterUrl || null, 512)}, ${Number(v.durationSec) || 30}, ${sqlTs(v.createdAt)});`
+      );
+    }
+
+    // Conversations & Messages (admin gets all, user gets participated conversations only)
+    const exportConvs = db.conversations.filter(
+      (c) => isAdmin || c.participantIds.includes(me.id)
+    );
+    const convIds = new Set(exportConvs.map((c) => c.id));
+    for (const c of exportConvs) {
+      lines.push(
+        `INSERT IGNORE INTO conversations (id, title, is_group, last_message_text, last_message_at) VALUES (${sqlStr(c.id, 64)}, ${sqlStr(c.title || null, 100)}, ${c.isGroup ? 1 : 0}, ${sqlStr(c.lastMessageText || '', 255)}, ${sqlTs(c.lastMessageAt)});`
+      );
+      for (const pid of c.participantIds) {
+        lines.push(
+          `INSERT IGNORE INTO conversation_participants (conversation_id, user_id) VALUES (${sqlStr(c.id, 64)}, ${sqlStr(pid, 64)});`
+        );
+      }
+    }
+    const exportMessages = db.messages.filter((m) => convIds.has(m.conversationId));
+    for (const m of exportMessages) {
+      lines.push(
+        `INSERT IGNORE INTO messages (id, conversation_id, sender_id, message_text, image_url, audio_url, created_at) VALUES (${sqlStr(m.id, 64)}, ${sqlStr(m.conversationId, 64)}, ${sqlStr(m.senderId, 64)}, ${sqlStr(m.text || '')}, ${sqlStr(m.imageUrl || null, 512)}, ${sqlStr(m.audioUrl || null, 512)}, ${sqlTs(m.createdAt)});`
+      );
+    }
+
+    // Notifications, Call Logs & Reports
+    const exportNotifs = db.notifications.filter((n) => isAdmin || n.userId === me.id);
+    for (const n of exportNotifs) {
+      lines.push(
+        `INSERT IGNORE INTO notifications (id, user_id, actor_id, notif_type, message, is_read, created_at) VALUES (${sqlStr(n.id, 64)}, ${sqlStr(n.userId, 64)}, ${sqlStr(n.actorId, 64)}, ${sqlStr(n.type)}, ${sqlStr(n.message, 255)}, ${n.read ? 1 : 0}, ${sqlTs(n.createdAt)});`
+      );
+    }
+
+    const exportCalls = db.calls.filter(
+      (c) => isAdmin || c.callerId === me.id || c.calleeId === me.id
+    );
+    for (const c of exportCalls) {
+      lines.push(
+        `INSERT IGNORE INTO call_logs (id, caller_id, callee_id, call_type, call_status, duration_sec, created_at) VALUES (${sqlStr(c.id, 64)}, ${sqlStr(c.callerId, 64)}, ${sqlStr(c.calleeId, 64)}, ${sqlStr(c.callType)}, ${sqlStr(c.status)}, ${Number(c.durationSec) || 0}, ${sqlTs(c.createdAt)});`
+      );
+    }
+
+    const exportReports = db.reports.filter((r) => isAdmin || r.reporterId === me.id);
+    for (const r of exportReports) {
+      lines.push(
+        `INSERT IGNORE INTO reports (id, reporter_id, target_type, target_id, reason, status, created_at) VALUES (${sqlStr(r.id, 64)}, ${sqlStr(r.reporterId, 64)}, ${sqlStr(r.targetType)}, ${sqlStr(r.targetId, 64)}, ${sqlStr(r.reason, 320)}, ${sqlStr(r.status)}, ${sqlTs(r.createdAt)});`
+      );
+    }
+
+    lines.push('', 'SET FOREIGN_KEY_CHECKS = 1;', '');
+    res.json({
+      filename: 'rahim_ullah_khan_live_backup.sql',
+      sql: lines.join('\n'),
+      counts: {
+        users: db.users.length,
+        posts: exportPosts.length,
+        shorts: db.shorts.length,
+        stories: db.stories.length,
+        messages: exportMessages.length,
+        calls: exportCalls.length,
+      },
+    });
+  });
+
   // Stories (24h expiration)
   app.get('/api/stories', requireAuth, (req: AuthedRequest, res) => {
     const now = Date.now();
@@ -1301,8 +1527,9 @@ async function startServer() {
     }
     const text = String(req.body?.text || '').trim();
     const imageUrl = typeof req.body?.imageUrl === 'string' ? req.body.imageUrl : undefined;
-    if (!text && !imageUrl) {
-      res.status(400).json({ error: 'Message text or image is required.' });
+    const audioUrl = typeof req.body?.audioUrl === 'string' ? req.body.audioUrl : undefined;
+    if (!text && !imageUrl && !audioUrl) {
+      res.status(400).json({ error: 'Message text, image, or voice note is required.' });
       return;
     }
     const msg: ChatMessage = {
@@ -1311,11 +1538,12 @@ async function startServer() {
       senderId: me.id,
       text: text.slice(0, 1500),
       imageUrl,
+      audioUrl,
       readBy: [me.id],
       createdAt: Date.now(),
     };
     db.messages.push(msg);
-    conv.lastMessageText = text || 'Sent a photo';
+    conv.lastMessageText = text || (audioUrl ? 'Voice note' : 'Sent a photo');
     conv.lastMessageAt = msg.createdAt;
     conv.participantIds
       .filter((pid) => pid !== me.id)
@@ -1327,7 +1555,7 @@ async function startServer() {
           actorName: me.name,
           actorAvatar: me.avatarUrl,
           type: 'message',
-          message: `sent you a message: "${(text || 'Photo').slice(0, 48)}"`,
+          message: `sent you a message: "${(text || (audioUrl ? 'Voice note' : 'Photo')).slice(0, 48)}"`,
           read: false,
           createdAt: Date.now(),
         });

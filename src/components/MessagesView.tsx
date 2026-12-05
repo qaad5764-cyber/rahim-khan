@@ -1,11 +1,13 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Ban,
   CheckCheck,
   Flag,
   Image as ImageIcon,
+  Mic,
   Phone,
   Send,
+  Square,
   Users,
   Video,
   X,
@@ -34,10 +36,51 @@ export function MessagesView({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [text, setText] = useState('');
   const [imageUrl, setImageUrl] = useState('');
+  const [recording, setRecording] = useState(false);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<BlobPart[]>([]);
 
   const [showNewGroup, setShowNewGroup] = useState(false);
   const [groupTitle, setGroupTitle] = useState('');
   const [selectedMembers, setSelectedMembers] = useState<string[]>([]);
+
+  async function toggleVoiceRecording() {
+    if (!selectedId) return;
+    if (recording && recorderRef.current) {
+      recorderRef.current.stop();
+      setRecording(false);
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      onNotify('Voice recording is unavailable in this browser.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      chunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunksRef.current.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(chunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        try {
+          const uploaded = await api.uploadMedia(blob);
+          await api.sendMessage(selectedId, { text: '', audioUrl: uploaded.url });
+          await loadMessages(selectedId);
+          await loadConversations();
+        } catch (err) {
+          onNotify(err instanceof Error ? err.message : 'Failed to send voice note.');
+        }
+      };
+      recorderRef.current = recorder;
+      recorder.start();
+      setRecording(true);
+    } catch {
+      onNotify('Microphone permission denied.');
+    }
+  }
 
   async function loadConversations() {
     const res = await api.listConversations();
@@ -301,6 +344,9 @@ export function MessagesView({
                           className="rounded-xl max-h-52 object-cover"
                         />
                       )}
+                      {m.audioUrl && (
+                        <audio controls src={m.audioUrl} className="max-w-full h-9" />
+                      )}
                       {m.text && <p className="leading-relaxed">{m.text}</p>}
                     </div>
                     <div className="flex items-center gap-1.5 mt-1 text-[11px] text-slate-400 tabular-nums">
@@ -354,6 +400,20 @@ export function MessagesView({
                   disabled={isPeerBlocked}
                   className="flex-1 min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-teal-600"
                 />
+                <button
+                  type="button"
+                  disabled={isPeerBlocked}
+                  onClick={toggleVoiceRecording}
+                  aria-label={recording ? 'Stop and send voice note' : 'Record voice note'}
+                  title={recording ? 'Stop & send voice note' : 'Record voice note'}
+                  className={`min-w-[44px] min-h-[44px] rounded-xl border flex items-center justify-center shrink-0 transition-colors ${
+                    recording
+                      ? 'bg-red-600 border-red-600 text-white'
+                      : 'border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {recording ? <Square className="w-4 h-4 fill-current" /> : <Mic className="w-4 h-4" />}
+                </button>
                 <button
                   type="submit"
                   disabled={isPeerBlocked || (!text.trim() && !imageUrl)}

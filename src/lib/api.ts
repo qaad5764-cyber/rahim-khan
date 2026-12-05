@@ -49,6 +49,11 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
+  publicStats: () =>
+    request<{ usersCount: number; postsCount: number; shortsCount: number; storiesCount: number }>(
+      '/api/public/stats'
+    ),
+
   register: (payload: { name: string; username: string; email: string; password: string }) =>
     request<AuthSession>('/api/auth/register', { method: 'POST', body: JSON.stringify(payload) }),
 
@@ -137,6 +142,25 @@ export const api = {
   sharePost: (postId: string) =>
     request<{ post: PostItem }>(`/api/posts/${postId}/share`, { method: 'POST' }),
 
+  toggleSavePost: (postId: string) =>
+    request<{ saved: boolean; me: UserProfile }>(`/api/posts/${postId}/save`, { method: 'POST' }),
+
+  getSqlSchema: () => request<{ filename: string; sql: string }>('/api/sql-schema'),
+
+  exportSqlWithData: () =>
+    request<{
+      filename: string;
+      sql: string;
+      counts: {
+        users: number;
+        posts: number;
+        shorts: number;
+        stories: number;
+        messages: number;
+        calls: number;
+      };
+    }>('/api/sql-export'),
+
   listStories: () => request<{ stories: StoryItem[] }>('/api/stories'),
 
   createStory: (payload: { imageUrl: string; caption: string }) =>
@@ -174,7 +198,10 @@ export const api = {
   listMessages: (conversationId: string) =>
     request<{ messages: ChatMessage[] }>(`/api/conversations/${conversationId}/messages`),
 
-  sendMessage: (conversationId: string, payload: { text: string; imageUrl?: string }) =>
+  sendMessage: (
+    conversationId: string,
+    payload: { text: string; imageUrl?: string; audioUrl?: string }
+  ) =>
     request<{ message: ChatMessage }>(`/api/conversations/${conversationId}/messages`, {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -225,8 +252,13 @@ export const api = {
       body: JSON.stringify({ action }),
     }),
 
-  uploadMedia: async (file: File): Promise<{ url: string; mime: string }> => {
-    const dataUrl = await readFileAsDataUrl(file);
+  uploadMedia: async (file: File | Blob): Promise<{ url: string; mime: string }> => {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Failed to read media file.'));
+      reader.readAsDataURL(file);
+    });
     return request<{ url: string; mime: string }>('/api/upload', {
       method: 'POST',
       body: JSON.stringify({ dataUrl }),

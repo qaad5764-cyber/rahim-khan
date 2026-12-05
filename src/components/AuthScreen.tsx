@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowRight, Eye, EyeOff, KeyRound, Moon, Sun } from 'lucide-react';
 import { api } from '../lib/api';
 import type { AuthSession } from '../types/social';
@@ -11,7 +11,7 @@ interface AuthScreenProps {
 }
 
 export function AuthScreen({ onSuccess, isDark, onToggleTheme }: AuthScreenProps) {
-  const [mode, setMode] = useState<'login' | 'signup' | 'reset'>('login');
+  const [mode, setMode] = useState<'login' | 'signup' | 'reset'>('signup');
   const [name, setName] = useState('');
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
@@ -23,9 +23,22 @@ export function AuthScreen({ onSuccess, isDark, onToggleTheme }: AuthScreenProps
   const [issuedCodeHint, setIssuedCodeHint] = useState('');
   const [newPassword, setNewPassword] = useState('');
 
+  const [stats, setStats] = useState<{
+    usersCount: number;
+    postsCount: number;
+    shortsCount: number;
+    storiesCount: number;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+
+  useEffect(() => {
+    api
+      .publicStats()
+      .then(setStats)
+      .catch(() => {});
+  }, []);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -95,14 +108,25 @@ export function AuthScreen({ onSuccess, isDark, onToggleTheme }: AuthScreenProps
         <section className="lg:col-span-6 flex flex-col justify-between gap-8">
           <div className="space-y-5">
             <p className="text-xs font-medium text-teal-700 dark:text-teal-400">
-              Social Networking · Messaging · Stories · Video Calling
+              Feed &amp; Stories · Voice Notes &amp; Chat · Short Videos · Video Calls
             </p>
             <h1 className="font-display text-4xl sm:text-5xl font-extrabold tracking-tight leading-[1.1] text-balance">
-              Connect, share stories, and build communities worldwide.
+              Apna social network — doston ke saath judein, share karein aur baat karein.
             </h1>
             <p className="text-base text-slate-600 dark:text-slate-300 max-w-xl leading-relaxed">
-              Experience the live RAHIM ULLAH KHAN social platform in your browser and inspect the complete Part 1 Flutter & Firebase mobile codebase with beginner-friendly Roman Urdu explanations.
+              Posts, 24-hour stories, TikTok-style short videos, WhatsApp-style voice notes aur live audio/video calls sab ek hi jagah. Naya account 10 second mein banayein ya neeche ek click mein dekhein.
             </p>
+            {stats && (
+              <div className="flex flex-wrap items-center gap-4 text-xs font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
+                <span>{stats.usersCount} Members</span>
+                <span aria-hidden="true">·</span>
+                <span>{stats.postsCount} Posts</span>
+                <span aria-hidden="true">·</span>
+                <span>{stats.shortsCount} Shorts</span>
+                <span aria-hidden="true">·</span>
+                <span>{stats.storiesCount} Active Stories</span>
+              </div>
+            )}
           </div>
 
           <div className="rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
@@ -113,14 +137,14 @@ export function AuthScreen({ onSuccess, isDark, onToggleTheme }: AuthScreenProps
             />
             <div className="p-5 flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 dark:border-slate-800">
               <div className="text-xs text-slate-600 dark:text-slate-400">
-                <span>Real-time Feed</span>
+                <span>Home Feed &amp; Shorts</span>
                 <span aria-hidden="true" className="mx-2">·</span>
-                <span>1-to-1 & Group Chat</span>
+                <span>Voice Notes &amp; Group Chat</span>
                 <span aria-hidden="true" className="mx-2">·</span>
-                <span>WebRTC Calls</span>
+                <span>HD Audio/Video Calls</span>
               </div>
               <span className="text-xs font-semibold text-teal-700 dark:text-teal-400">
-                Android · iOS · Web
+                Live Community
               </span>
             </div>
           </div>
@@ -321,7 +345,7 @@ export function AuthScreen({ onSuccess, isDark, onToggleTheme }: AuthScreenProps
 
             <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Instant preview accounts (for testing all features):
+                1-Click Instant Login (bina form bhare app check karein):
               </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <button

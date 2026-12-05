@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
 import {
+  Bookmark,
   Edit3,
   Flag,
   Heart,
   Image as ImageIcon,
   MessageCircle,
   Plus,
+  Search,
   Share2,
   Trash2,
   Video,
@@ -20,6 +22,7 @@ interface FeedViewProps {
   posts: PostItem[];
   stories: StoryItem[];
   onRefresh: () => Promise<void>;
+  onUserUpdated: (user: UserProfile) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -28,8 +31,11 @@ export function FeedView({
   posts,
   stories,
   onRefresh,
+  onUserUpdated,
   onNotify,
 }: FeedViewProps) {
+  const [feedFilter, setFeedFilter] = useState<'all' | 'friends' | 'saved'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   const [composerText, setComposerText] = useState('');
   const [composerMedia, setComposerMedia] = useState<string>('');
   const [composerMediaType, setComposerMediaType] = useState<'image' | 'video'>('image');
@@ -301,15 +307,74 @@ export function FeedView({
         </div>
       </form>
 
-      {/* Feed List */}
-      {posts.length === 0 ? (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center text-sm text-slate-500">
-          No posts in your feed yet. Share your first update above.
+      {/* Feed Filter & Search Toolbar */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
+          {(
+            [
+              { id: 'all', label: 'All Posts' },
+              { id: 'friends', label: 'Friends' },
+              { id: 'saved', label: 'Saved' },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setFeedFilter(tab.id)}
+              className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                feedFilter === tab.id
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
         </div>
-      ) : (
+        <div className="relative flex-1 sm:max-w-xs">
+          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search posts or authors..."
+            className="w-full min-h-[36px] pl-8 pr-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
+          />
+        </div>
+      </div>
+
+      {/* Feed List */}
+      {(() => {
+        const savedSet = new Set(currentUser.savedPosts || []);
+        const q = searchQuery.trim().toLowerCase();
+        const visiblePosts = posts.filter((p) => {
+          if (feedFilter === 'friends' && p.authorId !== currentUser.id && !currentUser.friends.includes(p.authorId)) {
+            return false;
+          }
+          if (feedFilter === 'saved' && !savedSet.has(p.id)) {
+            return false;
+          }
+          if (!q) return true;
+          return (
+            p.content.toLowerCase().includes(q) ||
+            p.authorName.toLowerCase().includes(q) ||
+            p.authorUsername.toLowerCase().includes(q)
+          );
+        });
+
+        if (visiblePosts.length === 0) {
+          return (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center text-sm text-slate-500">
+              No matching posts found.
+            </div>
+          );
+        }
+
+        return (
         <div className="space-y-5">
-          {posts.map((post) => {
+          {visiblePosts.map((post) => {
             const isLiked = post.likes.includes(currentUser.id);
+            const isSaved = savedSet.has(post.id);
             const canModify = post.authorId === currentUser.id || currentUser.role === 'admin';
             const showComments = Boolean(expandedComments[post.id]);
 
@@ -469,6 +534,24 @@ export function FeedView({
                       <span className="tabular-nums">{post.shares}</span>
                     </button>
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await api.toggleSavePost(post.id);
+                      onUserUpdated(res.me);
+                      onNotify(res.saved ? 'Post saved.' : 'Removed from saved posts.');
+                    }}
+                    aria-label={isSaved ? 'Remove bookmark' : 'Save post'}
+                    className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                      isSaved
+                        ? 'text-teal-700 dark:text-teal-400 bg-teal-50 dark:bg-teal-950/40'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Bookmark className={`w-4 h-4 ${isSaved ? 'fill-current' : ''}`} />
+                    <span>{isSaved ? 'Saved' : 'Save'}</span>
+                  </button>
                 </div>
 
                 {/* Comments Drawer */}
@@ -519,7 +602,8 @@ export function FeedView({
             );
           })}
         </div>
-      )}
+        );
+      })()}
 
       {/* Story Viewer Modal */}
       {activeStory && (

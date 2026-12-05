@@ -1,15 +1,28 @@
-import React, { useState } from 'react';
-import { Check, Copy, FolderTree, Terminal } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Check, Copy, Database, Download, FolderTree, Terminal } from 'lucide-react';
 import {
   FREE_TIER_LIMITS,
   PART_1_FILES,
   PART_1_FOLDER_TREE,
   PART_1_INSTALL_STEPS,
 } from '../data/flutterPart1';
+import { api } from '../lib/api';
 
 export function FlutterGuideView() {
   const [selectedFileId, setSelectedFileId] = useState(PART_1_FILES[0].id);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [mysqlSql, setMysqlSql] = useState<string>('');
+
+  const [liveSql, setLiveSql] = useState<string>('');
+  const [liveCounts, setLiveCounts] = useState<Record<string, number> | null>(null);
+  const [exportingLive, setExportingLive] = useState(false);
+
+  useEffect(() => {
+    api
+      .getSqlSchema()
+      .then((res) => setMysqlSql(res.sql))
+      .catch(() => {});
+  }, []);
 
   const activeFile = PART_1_FILES.find((f) => f.id === selectedFileId) || PART_1_FILES[0];
 
@@ -19,18 +32,109 @@ export function FlutterGuideView() {
     setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1800);
   }
 
+  function downloadSqlFile(filename: string, content: string) {
+    if (!content) return;
+    const blob = new Blob([content], { type: 'application/sql' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleExportLiveSql() {
+    setExportingLive(true);
+    try {
+      const res = await api.exportSqlWithData();
+      setLiveSql(res.sql);
+      setLiveCounts(res.counts);
+      downloadSqlFile(res.filename, res.sql);
+    } finally {
+      setExportingLive(false);
+    }
+  }
+
+  const displayedSql = liveSql || mysqlSql;
+
   return (
     <div className="space-y-6">
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-3">
         <p className="text-xs font-semibold text-teal-700 dark:text-teal-400">
-          Part 1 · Beginner-Friendly Roman Urdu Guide · Android & iOS
+          Part 1 · Beginner-Friendly Roman Urdu Guide · MySQL Workbench &amp; Flutter
         </p>
         <h2 className="font-display text-2xl font-bold text-balance">
-          RAHIM ULLAH KHAN — Flutter & Firebase A-to-Z Foundation
+          RAHIM ULLAH KHAN — MySQL Workbench Database &amp; Flutter Code
         </h2>
         <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed max-w-3xl">
-          Assalam-o-Alaikum! Agar aap programming mein bilkul naye hain to bilkul pareshan na hon. Is Part 1 mein hum zero se Flutter install karenge, Firebase free-tier project connect karenge, aur app ki solid foundation (Splash Screen, Custom Logo, Light/Dark Theme, aur 5-Tab Navigation) tayyar karenge.
+          Assalam-o-Alaikum! Is live app mein aapka saara data (users, posts, stories, short videos, WhatsApp voice notes, chats, aur calls) server par automatically save ho raha hai. Niche diye gaye buttons se aap poora <strong>MySQL Workbench (.sql)</strong> database + live data 1 click mein download karke apne PC ke MySQL Workbench mein run kar sakte hain.
         </p>
+      </section>
+
+      {/* MySQL Workbench Database & Live SQL Export */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Database className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+              <h3 className="font-display text-base font-bold">
+                MySQL Workbench Database (database/rahim_ullah_khan_mysql.sql)
+              </h3>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed max-w-2xl">
+              <strong>Imandari ki baat (Honest Note):</strong> Cloud preview (`ais-dev`) aapke ghar ke PC ke local MySQL Workbench (`localhost:3306`) se seedha connect nahi ho sakta jab tak aap backend ko apne PC par na chalayein. Is liye live web app server disk par save karti hai, aur yahan se aap <strong>16 tables + saara live data</strong> MySQL Workbench format (`.sql`) mein download karke apne SQL Server / MySQL Workbench mein import kar sakte hain.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportLiveSql}
+              disabled={exportingLive}
+              className="min-h-[40px] px-4 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-1.5"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{exportingLive ? 'Exporting SQL...' : 'Download Live Data + Schema (.sql)'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => downloadSqlFile('rahim_ullah_khan_mysql.sql', mysqlSql)}
+              disabled={!mysqlSql}
+              className="min-h-[40px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold flex items-center gap-1.5"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Empty Schema (.sql)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => copyText('mysql', displayedSql)}
+              disabled={!displayedSql}
+              className="min-h-[40px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold flex items-center gap-1.5"
+            >
+              {copiedId === 'mysql' ? <Check className="w-3.5 h-3.5 text-teal-600" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copiedId === 'mysql' ? 'SQL Copied' : 'Copy SQL'}</span>
+            </button>
+          </div>
+        </div>
+
+        {liveCounts && (
+          <div className="p-3 rounded-xl bg-teal-50 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-900 text-xs text-teal-900 dark:text-teal-200 tabular-nums">
+            Live SQL Ready: {liveCounts.users} users · {liveCounts.posts} posts · {liveCounts.shorts} shorts · {liveCounts.stories} stories · {liveCounts.messages} messages · {liveCounts.calls} calls
+          </div>
+        )}
+
+        <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-1.5 text-xs text-slate-700 dark:text-slate-300">
+          <p className="font-semibold text-slate-900 dark:text-white">
+            MySQL Workbench mein chalane ka asaan tarika (Roman Urdu):
+          </p>
+          <p>1. Upar <strong>Download Live Data + Schema (.sql)</strong> button par click karein.</p>
+          <p>2. Apne computer par <strong>MySQL Workbench</strong> kholein aur apna Local MySQL connection open karein.</p>
+          <p>3. Menu mein <strong>File → Open SQL Script...</strong> par click karke downloaded `.sql` file select karein.</p>
+          <p>4. Upar <strong>⚡ Lightning Bolt (Execute)</strong> icon dabayein, phir left sidebar par <strong>Refresh</strong> karein — <code>rahim_ullah_khan</code> database ke saare 16 tables aur live data ready honge!</p>
+        </div>
+
+        <pre className="bg-slate-950 text-slate-100 rounded-xl p-4 font-mono text-xs overflow-x-auto max-h-[340px] leading-relaxed">
+          {displayedSql || '-- Loading MySQL Workbench schema...'}
+        </pre>
       </section>
 
       {/* Honest Free-Tier Limits */}

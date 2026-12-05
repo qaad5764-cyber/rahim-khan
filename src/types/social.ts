@@ -21,6 +21,7 @@ export interface UserProfile {
   following: string[];
   friends: string[];
   blockedUsers: string[];
+  savedPosts?: string[];
   privacy: UserPrivacySettings;
   createdAt: number;
 }
@@ -102,6 +103,7 @@ export interface ChatMessage {
   senderId: string;
   text: string;
   imageUrl?: string;
+  audioUrl?: string;
   readBy: string[];
   createdAt: number;
 }
