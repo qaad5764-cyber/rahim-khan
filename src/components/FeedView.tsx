@@ -21,6 +21,8 @@ interface FeedViewProps {
   currentUser: UserProfile;
   posts: PostItem[];
   stories: StoryItem[];
+  externalSearchQuery?: string;
+  onOpenProfile: (userId: string) => void;
   onRefresh: () => Promise<void>;
   onUserUpdated: (user: UserProfile) => void;
   onNotify: (msg: string) => void;
@@ -30,12 +32,20 @@ export function FeedView({
   currentUser,
   posts,
   stories,
+  externalSearchQuery = '',
+  onOpenProfile,
   onRefresh,
   onUserUpdated,
   onNotify,
 }: FeedViewProps) {
-  const [feedFilter, setFeedFilter] = useState<'all' | 'friends' | 'saved'>('all');
+  const [feedFilter, setFeedFilter] = useState<'all' | 'friends' | 'videos' | 'saved'>('all');
   const [searchQuery, setSearchQuery] = useState('');
+
+  React.useEffect(() => {
+    if (externalSearchQuery) {
+      setSearchQuery(externalSearchQuery);
+    }
+  }, [externalSearchQuery]);
   const [composerText, setComposerText] = useState('');
   const [composerMedia, setComposerMedia] = useState<string>('');
   const [composerMediaType, setComposerMediaType] = useState<'image' | 'video'>('image');
@@ -249,7 +259,7 @@ export function FeedView({
         {composerMedia && (
           <div className="relative rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700">
             {composerMediaType === 'video' ? (
-              <video src={composerMedia} controls className="w-full max-h-72 bg-black" />
+              <video src={composerMedia} controls playsInline className="w-full max-h-72 bg-black" />
             ) : (
               <SafeImage src={composerMedia} alt="Selected upload" className="w-full max-h-72 object-cover" />
             )}
@@ -309,11 +319,12 @@ export function FeedView({
 
       {/* Feed Filter & Search Toolbar */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
+        <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl overflow-x-auto">
           {(
             [
               { id: 'all', label: 'All Posts' },
               { id: 'friends', label: 'Friends' },
+              { id: 'videos', label: 'Videos' },
               { id: 'saved', label: 'Saved' },
             ] as const
           ).map((tab) => (
@@ -351,6 +362,9 @@ export function FeedView({
           if (feedFilter === 'friends' && p.authorId !== currentUser.id && !currentUser.friends.includes(p.authorId)) {
             return false;
           }
+          if (feedFilter === 'videos' && p.mediaType !== 'video') {
+            return false;
+          }
           if (feedFilter === 'saved' && !savedSet.has(p.id)) {
             return false;
           }
@@ -384,16 +398,22 @@ export function FeedView({
                 className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden"
               >
                 <div className="p-4 sm:p-5 flex items-start justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => onOpenProfile(post.authorId)}
+                    className="flex items-center gap-3 min-w-0 text-left group"
+                  >
                     <SafeImage
                       src={post.authorAvatar}
                       alt={post.authorName}
                       variant="avatar"
                       fallbackLabel={post.authorName}
-                      className="w-10 h-10 rounded-full object-cover shrink-0"
+                      className="w-10 h-10 rounded-full object-cover shrink-0 ring-2 ring-transparent group-hover:ring-teal-500 transition-all"
                     />
                     <div className="min-w-0">
-                      <h3 className="font-display text-sm font-bold truncate">{post.authorName}</h3>
+                      <h3 className="font-display text-sm font-bold truncate group-hover:text-teal-700 dark:group-hover:text-teal-400">
+                        {post.authorName}
+                      </h3>
                       <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                         <span>@{post.authorUsername}</span>
                         <span aria-hidden="true" className="mx-1.5">·</span>
@@ -403,7 +423,7 @@ export function FeedView({
                         {post.updatedAt ? ' · Edited' : ''}
                       </p>
                     </div>
-                  </div>
+                  </button>
 
                   <div className="flex items-center gap-1 shrink-0">
                     {canModify && (
@@ -479,7 +499,13 @@ export function FeedView({
                   {post.mediaUrl && (
                     <div className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800">
                       {post.mediaType === 'video' ? (
-                        <video src={post.mediaUrl} controls className="w-full max-h-[420px] bg-black" />
+                        <video
+                          src={post.mediaUrl}
+                          controls
+                          playsInline
+                          preload="metadata"
+                          className="w-full max-h-[420px] bg-black"
+                        />
                       ) : (
                         <SafeImage
                           src={post.mediaUrl}
@@ -559,16 +585,28 @@ export function FeedView({
                   <div className="px-4 sm:px-5 py-4 border-t border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-3">
                     {post.comments.map((c) => (
                       <div key={c.id} className="flex items-start gap-2.5">
-                        <SafeImage
-                          src={c.authorAvatar}
-                          alt={c.authorName}
-                          variant="avatar"
-                          fallbackLabel={c.authorName}
-                          className="w-7 h-7 rounded-full object-cover shrink-0 mt-0.5"
-                        />
+                        <button
+                          type="button"
+                          onClick={() => onOpenProfile(c.authorId)}
+                          className="shrink-0 mt-0.5"
+                        >
+                          <SafeImage
+                            src={c.authorAvatar}
+                            alt={c.authorName}
+                            variant="avatar"
+                            fallbackLabel={c.authorName}
+                            className="w-7 h-7 rounded-full object-cover"
+                          />
+                        </button>
                         <div className="flex-1 min-w-0">
                           <div className="text-xs">
-                            <span className="font-semibold">{c.authorName}</span>
+                            <button
+                              type="button"
+                              onClick={() => onOpenProfile(c.authorId)}
+                              className="font-semibold hover:text-teal-700 dark:hover:text-teal-400 hover:underline"
+                            >
+                              {c.authorName}
+                            </button>
                             <span aria-hidden="true" className="mx-1.5 text-slate-400">·</span>
                             <span className="text-slate-500 dark:text-slate-400">
                               {formatRelativeTime(c.createdAt)}
@@ -610,7 +648,15 @@ export function FeedView({
         <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
           <div className="relative w-full max-w-md rounded-2xl overflow-hidden bg-slate-900 border border-slate-700">
             <div className="absolute top-3 left-3 right-3 z-10 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5 text-white">
+              <button
+                type="button"
+                onClick={() => {
+                  const id = activeStory.authorId;
+                  setActiveStory(null);
+                  onOpenProfile(id);
+                }}
+                className="flex items-center gap-2.5 text-white text-left"
+              >
                 <SafeImage
                   src={activeStory.authorAvatar}
                   alt={activeStory.authorName}
@@ -618,12 +664,12 @@ export function FeedView({
                   className="w-8 h-8 rounded-full object-cover"
                 />
                 <div>
-                  <p className="text-xs font-bold">{activeStory.authorName}</p>
+                  <p className="text-xs font-bold hover:underline">{activeStory.authorName}</p>
                   <p className="text-[11px] text-slate-300">
                     {formatRelativeTime(activeStory.createdAt)} · 24h story
                   </p>
                 </div>
-              </div>
+              </button>
               <button
                 type="button"
                 onClick={() => setActiveStory(null)}

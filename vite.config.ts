@@ -12,18 +12,33 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'icon.svg'],
+        includeAssets: [
+          'favicon.ico',
+          'apple-touch-icon.png',
+          'icon.svg',
+          'screenshots/mobile-feed.jpg',
+          'screenshots/desktop-feed.jpg',
+        ],
         manifest: {
           id: '/',
           name: 'RAHIM ULLAH KHAN',
           short_name: 'RUK Social',
           description:
-            'Social networking app with feed, 24h stories, short videos, voice notes, group chat, and audio/video calls.',
+            'Connect with friends, share posts & 24h stories, watch short videos, send voice notes, and make HD voice & video calls.',
+          lang: 'en',
+          dir: 'ltr',
           theme_color: '#0f766e',
           background_color: '#0f172a',
           display: 'standalone',
+          display_override: ['window-controls-overlay', 'standalone', 'minimal-ui'],
+          orientation: 'any',
           start_url: '/',
           scope: '/',
+          categories: ['social', 'communication'],
+          prefer_related_applications: false,
+          launch_handler: {
+            client_mode: 'focus-existing',
+          },
           icons: [
             {
               src: '/pwa-192x192.png',
@@ -44,10 +59,63 @@ export default defineConfig(() => {
               purpose: 'maskable',
             },
           ],
+          screenshots: [
+            {
+              src: '/screenshots/mobile-feed.jpg',
+              sizes: '768x1376',
+              type: 'image/jpeg',
+              form_factor: 'narrow',
+              label: 'Home Feed, 24h Stories, Voice & Video Calls',
+            },
+            {
+              src: '/screenshots/desktop-feed.jpg',
+              sizes: '1376x768',
+              type: 'image/jpeg',
+              form_factor: 'wide',
+              label: 'Social Workspace & Live Calling',
+            },
+          ],
+          shortcuts: [
+            {
+              name: 'Messages & Voice Notes',
+              short_name: 'Messages',
+              description: 'Open chats and send voice notes',
+              url: '/?tab=messages',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+            {
+              name: 'Voice & Video Calls',
+              short_name: 'Calls',
+              description: 'Start a live audio or video call',
+              url: '/?tab=calls',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+            {
+              name: 'Short Videos',
+              short_name: 'Shorts',
+              description: 'Watch trending short videos',
+              url: '/?tab=shorts',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+            {
+              name: 'Search People & IDs',
+              short_name: 'Search',
+              description: 'Find friends, accounts, and posts',
+              url: '/?search=1',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+          ],
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//],
+          navigateFallbackDenylist: [
+            /^\/api\//,
+            /^\/uploads\//,
+            /^\/videos\//,
+            /^\/ws/,
+            /^\/\.well-known\//,
+            /^\/privacy-policy/,
+          ],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

@@ -1,17 +1,44 @@
 import React, { useState } from 'react';
-import { Download, Smartphone, X } from 'lucide-react';
+import { Check, Copy, Download, Smartphone, X } from 'lucide-react';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
 
 interface PWAInstallButtonProps {
   compact?: boolean;
+  onOpenPlayStoreHub?: () => void;
 }
 
-export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = false }) => {
+export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
+  compact = false,
+  onOpenPlayStoreHub,
+}) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
+  const [copied, setCopied] = useState(false);
 
-  if (isInstalled) {
+  if (isInstalled && !onOpenPlayStoreHub) {
     return null;
+  }
+
+  const publicUrl =
+    typeof window !== 'undefined'
+      ? window.location.origin.replace('://ais-dev-', '://ais-pre-')
+      : '';
+
+  async function handleCopyUrl() {
+    try {
+      await navigator.clipboard.writeText(publicUrl);
+    } catch {
+      const el = document.createElement('textarea');
+      el.value = publicUrl;
+      el.style.position = 'fixed';
+      el.style.opacity = '0';
+      document.body.appendChild(el);
+      el.select();
+      document.execCommand('copy');
+      document.body.removeChild(el);
+    }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
   }
 
   async function handleClick() {
@@ -25,18 +52,20 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
 
   return (
     <>
-      <button
-        type="button"
-        onClick={handleClick}
-        className={
-          compact
-            ? 'min-h-[38px] px-3 rounded-lg border border-teal-700/30 dark:border-teal-500/40 bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-200 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0'
-            : 'min-h-[40px] px-3.5 rounded-xl border border-teal-700/30 dark:border-teal-500/40 bg-teal-50 dark:bg-teal-950/40 hover:bg-teal-100 dark:hover:bg-teal-950/70 text-teal-800 dark:text-teal-200 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0'
-        }
-      >
-        <Download className="w-3.5 h-3.5" />
-        <span>Install App</span>
-      </button>
+      {!isInstalled && (
+        <button
+          type="button"
+          onClick={handleClick}
+          className={
+            compact
+              ? 'min-h-[38px] px-3 rounded-lg border border-teal-700/30 dark:border-teal-500/40 bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-200 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0'
+              : 'min-h-[40px] px-3.5 rounded-xl border border-teal-700/30 dark:border-teal-500/40 bg-teal-50 dark:bg-teal-950/40 hover:bg-teal-100 dark:hover:bg-teal-950/70 text-teal-800 dark:text-teal-200 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0'
+          }
+        >
+          <Download className="w-3.5 h-3.5" />
+          <span>Install Mobile App</span>
+        </button>
+      )}
 
       {showGuide && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
@@ -45,7 +74,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
               <div className="flex items-center gap-2">
                 <Smartphone className="w-4 h-4 text-teal-700 dark:text-teal-400" />
                 <h3 className="font-display text-base font-bold">
-                  {isIOS ? 'iPhone / iPad par Install Karein' : 'Mobile / PC par Install Karein'}
+                  {isIOS ? 'iPhone / iPad par Install Karein' : 'Android / PC par App Install Karein'}
                 </h3>
               </div>
               <button
@@ -60,16 +89,47 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
 
             {isIOS ? (
               <div className="space-y-2 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                <p>1. Safari browser mein neeche <strong>Share</strong> icon dabayein.</p>
-                <p>2. Neeche scroll karke <strong>Add to Home Screen</strong> par tap karein.</p>
-                <p>3. Top right par <strong>Add</strong> dabayein — RAHIM ULLAH KHAN ka logo aapke phone screen par aa jayega!</p>
+                <p>1. Niche diya gaya link copy karke <strong>Safari</strong> browser mein kholein.</p>
+                <p>2. Safari mein <strong>Share</strong> icon dabakar <strong>Add to Home Screen</strong> select karein.</p>
+                <p>3. Top right par <strong>Add</strong> dabayein — RAHIM ULLAH KHAN ka icon home screen par aa jayega!</p>
               </div>
             ) : (
               <div className="space-y-2 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                <p>1. Agar aap preview ke andar hain to pehle Shared Link ko <strong>Chrome browser</strong> mein kholein.</p>
+                <p>1. Niche diya gaya link copy karke seedha <strong>Chrome browser</strong> mein kholein.</p>
                 <p>2. Chrome ke upar right side par <strong>⋮ (3 dots)</strong> menu dabayein.</p>
-                <p>3. <strong>Install app</strong> ya <strong>Add to Home screen</strong> select karein — app ka icon mobile screen par save ho jayega!</p>
+                <p>3. <strong>Install app</strong> ya <strong>Add to Home screen</strong> select karein — phone mein full-screen native app ki tarah khulega!</p>
               </div>
+            )}
+
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                readOnly
+                value={publicUrl}
+                onClick={(e) => e.currentTarget.select()}
+                className="flex-1 min-h-[38px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono text-[11px] select-all"
+              />
+              <button
+                type="button"
+                onClick={handleCopyUrl}
+                className="min-h-[38px] px-3 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-semibold flex items-center gap-1 shrink-0"
+              >
+                {copied ? <Check className="w-3.5 h-3.5 text-teal-600" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copied ? 'Copied' : 'Copy'}</span>
+              </button>
+            </div>
+
+            {onOpenPlayStoreHub && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowGuide(false);
+                  onOpenPlayStoreHub();
+                }}
+                className="w-full min-h-[38px] rounded-xl border border-teal-700/30 text-teal-700 dark:text-teal-300 text-xs font-semibold hover:bg-teal-50 dark:hover:bg-teal-950/40"
+              >
+                Google Play Store (.AAB / .APK) Setup Kholein
+              </button>
             )}
 
             <button

@@ -1,8 +1,10 @@
 import express, { Request, Response, NextFunction } from 'express';
+import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
+import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
 import type {
   UserProfile,
@@ -40,8 +42,54 @@ interface DatabaseSchema {
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const DB_FILE = path.join(DATA_DIR, 'rahim_social_db.json');
+const TWA_CONFIG_FILE = path.join(DATA_DIR, 'twa_config.json');
 const SECRET_FILE = path.join(DATA_DIR, '.session_secret');
 const PORT = Number(process.env.PORT || 3000);
+
+interface TwaConfig {
+  appName: string;
+  packageName: string;
+  sha256Fingerprints: string[];
+  supportEmail: string;
+  updatedAt: number;
+}
+
+const DEFAULT_TWA_CONFIG: TwaConfig = {
+  appName: 'RAHIM ULLAH KHAN',
+  packageName: 'app.rahimullahkhan.social',
+  sha256Fingerprints: [],
+  supportEmail: 'rahim@rahimullah.social',
+  updatedAt: Date.now(),
+};
+
+function loadTwaConfig(): TwaConfig {
+  try {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    if (fs.existsSync(TWA_CONFIG_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(TWA_CONFIG_FILE, 'utf8')) as Partial<TwaConfig>;
+      return {
+        appName: String(parsed.appName || DEFAULT_TWA_CONFIG.appName).trim(),
+        packageName: String(parsed.packageName || DEFAULT_TWA_CONFIG.packageName).trim(),
+        sha256Fingerprints: Array.isArray(parsed.sha256Fingerprints)
+          ? parsed.sha256Fingerprints.map((f) => String(f).trim().toUpperCase()).filter(Boolean)
+          : [],
+        supportEmail: String(parsed.supportEmail || DEFAULT_TWA_CONFIG.supportEmail).trim(),
+        updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+      };
+    }
+  } catch {
+    // ignore corrupt config and fall back to default
+  }
+  return { ...DEFAULT_TWA_CONFIG };
+}
+
+let twaConfig: TwaConfig = loadTwaConfig();
+
+function saveTwaConfig(next: TwaConfig): void {
+  twaConfig = next;
+  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(TWA_CONFIG_FILE, JSON.stringify(twaConfig, null, 2), 'utf8');
+}
 
 function resolveTokenSecret(): string {
   if (process.env.SESSION_SECRET) return process.env.SESSION_SECRET;
@@ -62,18 +110,55 @@ function resolveTokenSecret(): string {
 const TOKEN_SECRET = resolveTokenSecret();
 
 const sseClients = new Map<string, Set<Response>>();
+const wsClients = new Map<string, Set<WebSocket>>();
+const userLastSeen = new Map<string, number>();
+let signalSeq = 0;
+interface QueuedWebRtcSignal {
+  seq: number;
+  callId: string;
+  signalType: 'offer' | 'answer' | 'ice' | 'hangup' | 'decline';
+  callType: 'audio' | 'video';
+  fromUser: UserProfile;
+  payload?: unknown;
+  createdAt: number;
+}
+const pendingSignals = new Map<string, QueuedWebRtcSignal[]>();
+
+function isUserOnline(userId: string): boolean {
+  if ((wsClients.get(userId)?.size || 0) > 0) return true;
+  if ((sseClients.get(userId)?.size || 0) > 0) return true;
+  const seen = userLastSeen.get(userId) || 0;
+  return Date.now() - seen < 15000;
+}
+
+function sendWsJson(userId: string, packet: unknown): void {
+  const sockets = wsClients.get(userId);
+  if (!sockets || sockets.size === 0) return;
+  const raw = JSON.stringify(packet);
+  sockets.forEach((ws) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(raw);
+      } catch {
+        // ignore closed socket
+      }
+    }
+  });
+}
 
 function emitToUser(userId: string, event: string, data: unknown): void {
   const clients = sseClients.get(userId);
-  if (!clients) return;
-  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-  clients.forEach((res) => {
-    try {
-      res.write(payload);
-    } catch {
-      // ignore closed stream
-    }
-  });
+  if (clients) {
+    const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    clients.forEach((res) => {
+      try {
+        res.write(payload);
+      } catch {
+        // ignore closed stream
+      }
+    });
+  }
+  sendWsJson(userId, { type: event, data });
 }
 
 function emitBroadcast(event: string, data: unknown): void {
@@ -84,6 +169,18 @@ function emitBroadcast(event: string, data: unknown): void {
         res.write(payload);
       } catch {
         // ignore closed stream
+      }
+    });
+  });
+  const wsRaw = JSON.stringify({ type: event, data });
+  wsClients.forEach((sockets) => {
+    sockets.forEach((ws) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(wsRaw);
+        } catch {
+          // ignore closed socket
+        }
       }
     });
   });
@@ -179,7 +276,7 @@ function createSeedDatabase(): DatabaseSchema {
     blockedUsers: [],
     privacy: {
       profileVisibility: 'public',
-      allowCallsFrom: 'friends',
+      allowCallsFrom: 'everyone',
       showOnlineStatus: true,
     },
     createdAt: now - 20 * 24 * oneHour,
@@ -227,7 +324,7 @@ function createSeedDatabase(): DatabaseSchema {
     blockedUsers: [],
     privacy: {
       profileVisibility: 'public',
-      allowCallsFrom: 'friends',
+      allowCallsFrom: 'everyone',
       showOnlineStatus: false,
     },
     createdAt: now - 10 * 24 * oneHour,
@@ -291,6 +388,21 @@ function createSeedDatabase(): DatabaseSchema {
       visibility: 'public',
       createdAt: now - 14 * oneHour,
     },
+    {
+      id: 'post_4',
+      authorId: 'user_rahim',
+      authorName: 'Rahim Ullah Khan',
+      authorUsername: 'rahimullahkhan',
+      authorAvatar: rahim.avatarUrl,
+      content: 'Evening valley tour video — watch right here on the Feed or upload your own clips!',
+      mediaUrl: '/videos/feed_valley_tour.mp4',
+      mediaType: 'video',
+      likes: ['user_ayesha', 'user_hamza'],
+      shares: 5,
+      comments: [],
+      visibility: 'public',
+      createdAt: now - 5 * oneHour,
+    },
   ];
 
   const stories: StoryItem[] = [
@@ -328,9 +440,9 @@ function createSeedDatabase(): DatabaseSchema {
       authorUsername: 'rahimullahkhan',
       authorAvatar: rahim.avatarUrl,
       title: 'Part 1 Architecture Walkthrough — Modular Flutter Social App',
-      videoUrl: '',
+      videoUrl: '/videos/short_tech_studio.mp4',
       posterUrl: '/src/assets/images/post_tech_workspace_1796483615180.jpg',
-      durationSec: 42,
+      durationSec: 8,
       likes: ['user_ayesha', 'user_hamza'],
       comments: [
         {
@@ -351,9 +463,9 @@ function createSeedDatabase(): DatabaseSchema {
       authorUsername: 'zainab_lens',
       authorAvatar: zainab.avatarUrl,
       title: 'Sunrise Reflection — Alpine Trail Timelapse',
-      videoUrl: '',
+      videoUrl: '/videos/short_nature_timelapse.mp4',
       posterUrl: '/src/assets/images/post_nature_scenery_1796483615857.jpg',
-      durationSec: 28,
+      durationSec: 8,
       likes: ['user_rahim'],
       comments: [],
       createdAt: now - 11 * oneHour,
@@ -507,7 +619,44 @@ function loadDb(): DatabaseSchema {
   }
   try {
     const raw = fs.readFileSync(DB_FILE, 'utf8');
-    return JSON.parse(raw) as DatabaseSchema;
+    const parsed = JSON.parse(raw) as DatabaseSchema;
+    let changed = false;
+    for (const s of parsed.shorts || []) {
+      if (s.id === 'short_1' && !s.videoUrl) {
+        s.videoUrl = '/videos/short_tech_studio.mp4';
+        s.durationSec = 8;
+        changed = true;
+      } else if (s.id === 'short_2' && !s.videoUrl) {
+        s.videoUrl = '/videos/short_nature_timelapse.mp4';
+        s.durationSec = 8;
+        changed = true;
+      }
+    }
+    if (Array.isArray(parsed.posts) && !parsed.posts.some((p) => p.mediaType === 'video')) {
+      const rahimUser = parsed.users?.find((u) => u.id === 'user_rahim') || parsed.users?.[0];
+      if (rahimUser) {
+        parsed.posts.splice(1, 0, {
+          id: 'post_4',
+          authorId: rahimUser.id,
+          authorName: rahimUser.name,
+          authorUsername: rahimUser.username,
+          authorAvatar: rahimUser.avatarUrl,
+          content: 'Evening valley tour video — watch right here on the Feed or upload your own clips!',
+          mediaUrl: '/videos/feed_valley_tour.mp4',
+          mediaType: 'video',
+          likes: [],
+          shares: 3,
+          comments: [],
+          visibility: 'public',
+          createdAt: Date.now() - 3 * 3600 * 1000,
+        });
+        changed = true;
+      }
+    }
+    if (changed) {
+      fs.writeFileSync(DB_FILE, JSON.stringify(parsed, null, 2), 'utf8');
+    }
+    return parsed;
   } catch {
     const initial = createSeedDatabase();
     fs.writeFileSync(DB_FILE, JSON.stringify(initial, null, 2), 'utf8');
@@ -525,9 +674,52 @@ interface AuthedRequest extends Request {
   currentUser?: StoredUser;
 }
 
-function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+function parseCookieValue(cookieHeader: string | undefined, name: string): string {
+  if (!cookieHeader) return '';
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return '';
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  return req.secure || proto.includes('https');
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const maxAge = 365 * 24 * 60 * 60;
+  const attrs = isHttpsRequest(req) ? 'SameSite=None; Secure' : 'SameSite=Lax';
+  res.setHeader(
+    'Set-Cookie',
+    `ruk_session=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAge}; HttpOnly; ${attrs}`
+  );
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const attrs = isHttpsRequest(req) ? 'SameSite=None; Secure' : 'SameSite=Lax';
+  res.setHeader(
+    'Set-Cookie',
+    `ruk_session=; Path=/; Max-Age=0; HttpOnly; ${attrs}`
+  );
+}
+
+function extractRequestToken(req: Request): string {
   const header = req.headers.authorization || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  if (header.startsWith('Bearer ')) {
+    const bearer = header.slice(7).trim();
+    if (bearer) return bearer;
+  }
+  return parseCookieValue(req.headers.cookie, 'ruk_session');
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const token = extractRequestToken(req);
   const userId = token ? verifyToken(token) : null;
   if (!userId) {
     res.status(401).json({ error: 'Authentication required' });
@@ -561,7 +753,8 @@ async function startServer() {
 
   // Real-time Server-Sent Events (SSE) stream
   app.get('/api/events', (req, res) => {
-    const token = String(req.query.token || '').trim();
+    const token =
+      String(req.query.token || '').trim() || parseCookieValue(req.headers.cookie, 'ruk_session');
     const userId = token ? verifyToken(token) : null;
     if (!userId) {
       res.status(401).json({ error: 'Authentication required' });
@@ -635,40 +828,87 @@ async function startServer() {
     res.status(201).json({ url: `/uploads/${filename}`, mime });
   });
 
-  // WebRTC Peer-to-Peer Signaling (Offer / Answer / ICE / Hangup / Decline)
-  app.post('/api/webrtc/signal', requireAuth, (req: AuthedRequest, res) => {
-    const me = req.currentUser!;
-    const { targetUserId, callId, signalType, callType, payload } = req.body || {};
+  function dispatchWebRtcSignal(
+    me: StoredUser,
+    body: {
+      targetUserId?: string;
+      callId?: string;
+      signalType?: string;
+      callType?: string;
+      payload?: unknown;
+    }
+  ): { status: number; error?: string; peerOnline?: boolean } {
+    userLastSeen.set(me.id, Date.now());
+    const { targetUserId, callId, signalType, callType, payload } = body || {};
     const target = db.users.find((u) => u.id === targetUserId);
-    if (!target) {
-      res.status(404).json({ error: 'Target user not found.' });
-      return;
+    if (!target || target.id === me.id) {
+      return { status: 404, error: 'Target user not found.' };
     }
     if (target.blockedUsers.includes(me.id) || me.blockedUsers.includes(target.id)) {
-      res.status(403).json({ error: 'Calling unavailable for this user.' });
-      return;
+      return { status: 403, error: 'Calling unavailable for this user.' };
     }
     if (signalType === 'offer' && target.privacy.allowCallsFrom === 'nobody') {
-      res.status(403).json({ error: `${target.name} has disabled incoming calls.` });
-      return;
+      return { status: 403, error: `${target.name} has disabled incoming calls.` };
     }
     if (
       signalType === 'offer' &&
       target.privacy.allowCallsFrom === 'friends' &&
       !target.friends.includes(me.id)
     ) {
-      res.status(403).json({ error: `${target.name} only accepts calls from friends.` });
-      return;
+      return { status: 403, error: `${target.name} only accepts calls from friends.` };
     }
 
-    emitToUser(target.id, 'webrtc_signal', {
+    const validType =
+      signalType === 'answer' ||
+      signalType === 'ice' ||
+      signalType === 'hangup' ||
+      signalType === 'decline'
+        ? signalType
+        : 'offer';
+
+    signalSeq += 1;
+    const signal: QueuedWebRtcSignal = {
+      seq: signalSeq,
       callId: String(callId || ''),
-      signalType,
+      signalType: validType,
       callType: callType === 'video' ? 'video' : 'audio',
       fromUser: sanitizeUser(me),
       payload,
-    });
-    res.json({ delivered: true });
+      createdAt: Date.now(),
+    };
+
+    const existing = pendingSignals.get(target.id) || [];
+    const fresh = existing.filter((s) => Date.now() - s.createdAt < 90000);
+    fresh.push(signal);
+    if (fresh.length > 80) fresh.splice(0, fresh.length - 80);
+    pendingSignals.set(target.id, fresh);
+
+    emitToUser(target.id, 'webrtc_signal', signal);
+    return { status: 200, peerOnline: isUserOnline(target.id) };
+  }
+
+  // WebRTC Peer-to-Peer Signaling (Offer / Answer / ICE / Hangup / Decline)
+  app.post('/api/webrtc/signal', requireAuth, (req: AuthedRequest, res) => {
+    const result = dispatchWebRtcSignal(req.currentUser!, req.body || {});
+    if (result.error) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ delivered: true, peerOnline: Boolean(result.peerOnline) });
+  });
+
+  app.get('/api/webrtc/poll', requireAuth, (req: AuthedRequest, res) => {
+    const me = req.currentUser!;
+    userLastSeen.set(me.id, Date.now());
+    const since = Number(req.query.since || 0) || 0;
+    const queue = (pendingSignals.get(me.id) || []).filter((s) => Date.now() - s.createdAt < 90000);
+    pendingSignals.set(me.id, queue);
+    const signals = queue.filter((s) => s.seq > since);
+    const onlineUserIds = db.users
+      .filter((u) => !u.suspended && u.privacy?.showOnlineStatus !== false && isUserOnline(u.id))
+      .map((u) => u.id);
+    const usersCount = db.users.filter((u) => !u.suspended).length;
+    res.json({ signals, onlineUserIds, usersCount });
   });
 
   // Public live community metrics (non-sensitive counts only)
@@ -728,7 +968,10 @@ async function startServer() {
     };
     db.users.push(newUser);
     saveDb();
+    userLastSeen.set(newUser.id, Date.now());
+    emitBroadcast('feed_update', { type: 'user_registered', userId: newUser.id });
     const token = signToken(newUser.id);
+    setSessionCookie(req, res, token);
     res.status(201).json({ token, user: sanitizeUser(newUser) });
   });
 
@@ -746,6 +989,7 @@ async function startServer() {
       return;
     }
     const token = signToken(user.id);
+    setSessionCookie(req, res, token);
     res.json({ token, user: sanitizeUser(user) });
   });
 
@@ -759,7 +1003,14 @@ async function startServer() {
       return;
     }
     const token = signToken(user.id);
+    setSessionCookie(req, res, token);
     res.json({ token, user: sanitizeUser(user) });
+  });
+
+  // Auth: Explicit Logout (clears persistent cookie)
+  app.post('/api/auth/logout', (req, res) => {
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
   });
 
   // Auth: Password Reset Request & Confirm
@@ -796,7 +1047,9 @@ async function startServer() {
 
   // Auth: Current user
   app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
-    res.json({ user: sanitizeUser(req.currentUser!) });
+    const token = extractRequestToken(req) || signToken(req.currentUser!.id);
+    setSessionCookie(req, res, token);
+    res.json({ user: sanitizeUser(req.currentUser!), token });
   });
 
   // Update Profile & Privacy
@@ -841,6 +1094,7 @@ async function startServer() {
           u.username.toLowerCase().includes(q) ||
           u.location.toLowerCase().includes(q)
       )
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
       .map(sanitizeUser);
     res.json({ users: list });
   });
@@ -1701,6 +1955,147 @@ async function startServer() {
     res.json({ report });
   });
 
+  function normalizeSha256Fingerprint(raw: string): string | null {
+    const cleaned = raw.replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+    if (cleaned.length !== 64) return null;
+    return cleaned.match(/.{2}/g)!.join(':');
+  }
+
+  function escapeHtml(text: string): string {
+    return text
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  // Android Digital Asset Links for Google Play Store Trusted Web Activity (TWA)
+  app.get('/.well-known/assetlinks.json', (_req, res) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    if (!twaConfig.packageName || twaConfig.sha256Fingerprints.length === 0) {
+      res.json([]);
+      return;
+    }
+    res.json([
+      {
+        relation: ['delegate_permission/common.handle_all_urls'],
+        target: {
+          namespace: 'android_app',
+          package_name: twaConfig.packageName,
+          sha256_cert_fingerprints: twaConfig.sha256Fingerprints,
+        },
+      },
+    ]);
+  });
+
+  // Google Play Console & User-Facing Privacy Policy
+  app.get('/privacy-policy', (_req, res) => {
+    const safeAppName = escapeHtml(twaConfig.appName || 'RAHIM ULLAH KHAN');
+    const safeSupportEmail = escapeHtml(twaConfig.supportEmail || 'rahim@rahimullah.social');
+    const updatedDate = new Date(twaConfig.updatedAt || Date.now()).toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(`<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Privacy Policy — ${safeAppName}</title>
+    <style>
+      body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 24px 16px; line-height: 1.65; }
+      .wrap { max-width: 780px; margin: 0 auto; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 28px 24px; box-shadow: 0 4px 20px rgba(15, 23, 42, 0.04); }
+      h1 { margin: 0 0 6px; font-size: 1.5rem; color: #0f766e; }
+      h2 { margin: 22px 0 8px; font-size: 1.05rem; color: #0f172a; }
+      p, li { font-size: 0.94rem; color: #334155; }
+      ul { padding-left: 20px; }
+      .meta { font-size: 0.82rem; color: #64748b; margin-bottom: 18px; }
+      .btn { display: inline-block; margin-top: 20px; padding: 10px 16px; background: #0f766e; color: #ffffff; text-decoration: none; border-radius: 10px; font-size: 0.875rem; font-weight: 600; }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <h1>Privacy Policy — ${safeAppName}</h1>
+      <p class="meta">Effective Date: ${updatedDate} · Package ID: ${escapeHtml(twaConfig.packageName)}</p>
+
+      <p><strong>${safeAppName}</strong> respects your privacy and is committed to protecting your personal information across our web and Android application experiences.</p>
+
+      <h2>1. Information We Collect</h2>
+      <ul>
+        <li><strong>Account Details:</strong> Name, username, email address, profile bio, location, avatar, and cover image provided during registration or profile editing.</li>
+        <li><strong>User Content:</strong> Posts, 24-hour stories, short videos, comments, direct messages, and voice notes you voluntarily share on the platform.</li>
+        <li><strong>Network &amp; Call Signaling:</strong> Temporary online presence and real-time call signaling identifiers used solely to connect audio/video calls between participants.</li>
+      </ul>
+
+      <h2>2. Camera, Microphone &amp; Media Permissions</h2>
+      <p>Our app requests <strong>Camera</strong> and <strong>Microphone</strong> access strictly when you actively start or accept an audio/video call, record a voice message, or capture/upload photos and short videos. Audio and video streams are never recorded or accessed silently in the background.</p>
+
+      <h2>3. Privacy Controls &amp; User Safety</h2>
+      <ul>
+        <li>You can limit profile visibility (Public or Friends Only), restrict who can call you (Everyone, Friends Only, or Nobody), and hide your online status inside Profile Settings.</li>
+        <li>You can block abusive accounts or submit moderation reports directly from posts, profiles, or chats.</li>
+      </ul>
+
+      <h2>4. Data Retention &amp; Deletion Requests</h2>
+      <p>Your account session stays signed in locally on your device until you tap Sign Out. To request account or data deletion, or if you have any privacy questions, contact us at <a href="mailto:${safeSupportEmail}">${safeSupportEmail}</a>.</p>
+
+      <h2>5. Children's Privacy</h2>
+      <p>${safeAppName} is intended for users aged 13 and older and does not knowingly collect personal data from children under 13.</p>
+
+      <a class="btn" href="/">Back to ${safeAppName}</a>
+    </main>
+  </body>
+</html>`);
+  });
+
+  app.get('/api/twa-config', (_req, res) => {
+    res.json({ config: twaConfig });
+  });
+
+  app.post('/api/twa-config', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const body = req.body || {};
+    const appName = String(body.appName || twaConfig.appName || 'RAHIM ULLAH KHAN').trim();
+    const packageName = String(body.packageName || '').trim();
+    const supportEmail = String(body.supportEmail || twaConfig.supportEmail || 'rahim@rahimullah.social').trim();
+    const rawFingerprints = Array.isArray(body.sha256Fingerprints)
+      ? body.sha256Fingerprints
+      : String(body.sha256Fingerprints || '')
+          .split(/[\n,]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+
+    if (!/^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/.test(packageName)) {
+      res.status(400).json({
+        error: 'Valid Android Package Name enter karein (maslan: com.rahimullahkhan.social).',
+      });
+      return;
+    }
+
+    const normalizedFingerprints: string[] = [];
+    for (const raw of rawFingerprints) {
+      const normalized = normalizeSha256Fingerprint(String(raw));
+      if (!normalized) {
+        res.status(400).json({
+          error: 'SHA-256 fingerprint 64 hex characters ka hona chahiye (maslan AA:BB:CC:...).',
+        });
+        return;
+      }
+      if (!normalizedFingerprints.includes(normalized)) {
+        normalizedFingerprints.push(normalized);
+      }
+    }
+
+    const nextConfig: TwaConfig = {
+      appName: appName || 'RAHIM ULLAH KHAN',
+      packageName,
+      sha256Fingerprints: normalizedFingerprints,
+      supportEmail: supportEmail || 'rahim@rahimullah.social',
+      updatedAt: Date.now(),
+    };
+    saveTwaConfig(nextConfig);
+    res.json({ config: nextConfig });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1715,7 +2110,129 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+
+  httpServer.on('upgrade', (request, socket, head) => {
+    try {
+      const parsedUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+      if (parsedUrl.pathname !== '/ws') {
+        return;
+      }
+      const token =
+        parsedUrl.searchParams.get('token')?.trim() ||
+        parseCookieValue(request.headers.cookie, 'ruk_session');
+      const userId = token ? verifyToken(token) : null;
+      const user = userId ? db.users.find((u) => u.id === userId && !u.suspended) : null;
+      if (!user) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, user.id);
+      });
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  wss.on('connection', (ws: WebSocket, userId: string) => {
+    if (!wsClients.has(userId)) wsClients.set(userId, new Set());
+    wsClients.get(userId)!.add(ws);
+    userLastSeen.set(userId, Date.now());
+
+    const broadcastOnline = () => {
+      const onlineUserIds = db.users
+        .filter((u) => !u.suspended && u.privacy?.showOnlineStatus !== false && isUserOnline(u.id))
+        .map((u) => u.id);
+      emitBroadcast('presence_update', { onlineUserIds });
+    };
+    broadcastOnline();
+
+    ws.on('message', (rawBuf) => {
+      try {
+        const msg = JSON.parse(rawBuf.toString('utf8')) as {
+          type?: string;
+          targetUserId?: string;
+          callId?: string;
+          signalType?: string;
+          callType?: string;
+          payload?: unknown;
+          sampleRate?: number;
+          pcmBase64?: string;
+          frameDataUrl?: string;
+          micMuted?: boolean;
+          cameraOff?: boolean;
+        };
+        const me = db.users.find((u) => u.id === userId && !u.suspended);
+        if (!me) return;
+        userLastSeen.set(userId, Date.now());
+
+        if (msg.type === 'ping') {
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'pong' }));
+          return;
+        }
+
+        if (msg.type === 'webrtc:signal') {
+          dispatchWebRtcSignal(me, {
+            targetUserId: msg.targetUserId,
+            callId: msg.callId,
+            signalType: msg.signalType,
+            callType: msg.callType,
+            payload: msg.payload,
+          });
+          return;
+        }
+
+        const targetId = String(msg.targetUserId || '');
+        if (!targetId || targetId === userId) return; // STRICT: Never loop back to sender
+        const target = db.users.find((u) => u.id === targetId && !u.suspended);
+        if (!target || target.blockedUsers.includes(userId) || me.blockedUsers.includes(targetId)) {
+          return;
+        }
+
+        if (msg.type === 'call:relay_audio' && typeof msg.pcmBase64 === 'string') {
+          if (msg.pcmBase64.length > 32768) return;
+          sendWsJson(targetId, {
+            type: 'call:relay_audio',
+            callId: String(msg.callId || ''),
+            fromUserId: userId,
+            sampleRate: Number(msg.sampleRate) || 16000,
+            pcmBase64: msg.pcmBase64,
+          });
+        } else if (msg.type === 'call:relay_video' && typeof msg.frameDataUrl === 'string') {
+          if (!msg.frameDataUrl.startsWith('data:image/jpeg;base64,') || msg.frameDataUrl.length > 180000) {
+            return;
+          }
+          sendWsJson(targetId, {
+            type: 'call:relay_video',
+            callId: String(msg.callId || ''),
+            fromUserId: userId,
+            frameDataUrl: msg.frameDataUrl,
+          });
+        } else if (msg.type === 'call:relay_state') {
+          sendWsJson(targetId, {
+            type: 'call:relay_state',
+            callId: String(msg.callId || ''),
+            fromUserId: userId,
+            micMuted: Boolean(msg.micMuted),
+            cameraOff: Boolean(msg.cameraOff),
+          });
+        }
+      } catch {
+        // ignore malformed websocket packet
+      }
+    });
+
+    ws.on('close', () => {
+      wsClients.get(userId)?.delete(ws);
+      if (wsClients.get(userId)?.size === 0) wsClients.delete(userId);
+      broadcastOnline();
+    });
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`RAHIM ULLAH KHAN server listening on http://localhost:${PORT}`);
   });
 }

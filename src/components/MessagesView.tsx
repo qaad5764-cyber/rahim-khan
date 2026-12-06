@@ -5,7 +5,9 @@ import {
   Flag,
   Image as ImageIcon,
   Mic,
+  Pause,
   Phone,
+  Play,
   Send,
   Square,
   Users,
@@ -13,12 +15,147 @@ import {
   X,
 } from 'lucide-react';
 import { api, formatRelativeTime } from '../lib/api';
+import {
+  claimExclusiveMedia,
+  getLatestMediaClaimToken,
+  pauseAllNonCallMedia,
+} from '../lib/mediaPlayerSync';
 import type { ChatMessage, ConversationItem, UserProfile } from '../types/social';
 import { SafeImage } from './BrandAndMedia';
+
+function formatAudioClock(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '0:00';
+  const total = Math.floor(sec);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function VoiceNotePlayer({ src, mine }: { src: string; mine: boolean }) {
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [rate, setRate] = useState<1 | 1.5 | 2>(1);
+
+  useEffect(() => {
+    const el = audioRef.current;
+    if (!el) return;
+    el.playbackRate = rate;
+  }, [rate]);
+
+  async function togglePlay() {
+    const el = audioRef.current;
+    if (!el) return;
+    if (el.paused) {
+      const token = claimExclusiveMedia(el);
+      try {
+        await el.play();
+        if (getLatestMediaClaimToken() !== token) {
+          el.pause();
+          setPlaying(false);
+        }
+      } catch {
+        setPlaying(false);
+      }
+    } else {
+      el.pause();
+    }
+  }
+
+  function cycleRate() {
+    setRate((prev) => (prev === 1 ? 1.5 : prev === 1.5 ? 2 : 1));
+  }
+
+  const maxDuration = duration > 0 && Number.isFinite(duration) ? duration : 1;
+
+  return (
+    <div
+      className={`flex items-center gap-2.5 min-w-[210px] sm:min-w-[240px] px-2.5 py-1.5 rounded-xl ${
+        mine ? 'bg-teal-800/70 text-white' : 'bg-slate-100 dark:bg-slate-900/70 text-slate-900 dark:text-slate-100'
+      }`}
+    >
+      <audio
+        ref={audioRef}
+        src={src}
+        preload="metadata"
+        onPlay={() => {
+          if (audioRef.current) claimExclusiveMedia(audioRef.current);
+          setPlaying(true);
+        }}
+        onPause={() => setPlaying(false)}
+        onEnded={() => {
+          setPlaying(false);
+          setCurrentTime(0);
+        }}
+        onLoadedMetadata={(e) => {
+          const d = e.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) setDuration(d);
+        }}
+        onDurationChange={(e) => {
+          const d = e.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) setDuration(d);
+        }}
+        onTimeUpdate={(e) => {
+          setCurrentTime(e.currentTarget.currentTime);
+        }}
+        className="hidden"
+      />
+      <button
+        type="button"
+        onClick={togglePlay}
+        aria-label={playing ? 'Pause voice note' : 'Play voice note'}
+        className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 transition-colors ${
+          mine
+            ? 'bg-white text-teal-800 hover:bg-teal-50'
+            : 'bg-teal-700 text-white hover:bg-teal-800'
+        }`}
+      >
+        {playing ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current ml-0.5" />}
+      </button>
+
+      <div className="flex-1 min-w-0 space-y-1">
+        <input
+          type="range"
+          min={0}
+          max={maxDuration}
+          step={0.05}
+          value={Math.min(currentTime, maxDuration)}
+          onChange={(e) => {
+            const next = Number(e.target.value);
+            if (audioRef.current && Number.isFinite(next)) {
+              audioRef.current.currentTime = next;
+              setCurrentTime(next);
+            }
+          }}
+          aria-label="Seek voice note"
+          className={`w-full h-1.5 rounded-lg cursor-pointer ${
+            mine ? 'accent-white' : 'accent-teal-700'
+          }`}
+        />
+        <div className="flex items-center justify-between text-[10px] tabular-nums opacity-85">
+          <span>{formatAudioClock(playing || currentTime > 0 ? currentTime : duration)}</span>
+          <button
+            type="button"
+            onClick={cycleRate}
+            className={`px-1.5 py-0.5 rounded font-semibold ${
+              mine ? 'bg-teal-900/80 text-white' : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
+            }`}
+          >
+            {rate}x
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 interface MessagesViewProps {
   currentUser: UserProfile;
   users: UserProfile[];
+  initialChatUserId?: string | null;
+  onClearInitialChat?: () => void;
+  onOpenProfile: (userId: string) => void;
   onStartCall: (targetUser: UserProfile, type: 'audio' | 'video') => void;
   onUserUpdated: (user: UserProfile) => void;
   onNotify: (msg: string) => void;
@@ -27,6 +164,9 @@ interface MessagesViewProps {
 export function MessagesView({
   currentUser,
   users,
+  initialChatUserId,
+  onClearInitialChat,
+  onOpenProfile,
   onStartCall,
   onUserUpdated,
   onNotify,
@@ -56,6 +196,7 @@ export function MessagesView({
       return;
     }
     try {
+      pauseAllNonCallMedia();
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const recorder = new MediaRecorder(stream);
       chunksRef.current = [];
@@ -99,6 +240,13 @@ export function MessagesView({
   useEffect(() => {
     loadConversations();
   }, []);
+
+  useEffect(() => {
+    if (!initialChatUserId) return;
+    handleStartDirectChat(initialChatUserId).finally(() => {
+      onClearInitialChat?.();
+    });
+  }, [initialChatUserId]);
 
   useEffect(() => {
     if (!selectedId) return;
@@ -257,16 +405,38 @@ export function MessagesView({
         {selectedConv && activeMeta ? (
           <>
             <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <h3 className="font-display text-sm font-bold truncate">{activeMeta.name}</h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                  {selectedConv.isGroup
-                    ? `${selectedConv.participantIds.length} participants`
-                    : activeMeta.peer
-                      ? `@${activeMeta.peer.username}`
+              {activeMeta.peer ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenProfile(activeMeta.peer!.id)}
+                  className="min-w-0 flex items-center gap-2.5 text-left group"
+                >
+                  <SafeImage
+                    src={activeMeta.peer.avatarUrl}
+                    alt={activeMeta.peer.name}
+                    variant="avatar"
+                    fallbackLabel={activeMeta.peer.name}
+                    className="w-9 h-9 rounded-full object-cover shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <h3 className="font-display text-sm font-bold truncate group-hover:text-teal-700 dark:group-hover:text-teal-400">
+                      {activeMeta.name}
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                      @{activeMeta.peer.username} · View ID
+                    </p>
+                  </div>
+                </button>
+              ) : (
+                <div className="min-w-0">
+                  <h3 className="font-display text-sm font-bold truncate">{activeMeta.name}</h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                    {selectedConv.isGroup
+                      ? `${selectedConv.participantIds.length} participants`
                       : 'Direct message'}
-                </p>
-              </div>
+                  </p>
+                </div>
+              )}
               {activeMeta.peer && (
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
@@ -344,9 +514,7 @@ export function MessagesView({
                           className="rounded-xl max-h-52 object-cover"
                         />
                       )}
-                      {m.audioUrl && (
-                        <audio controls src={m.audioUrl} className="max-w-full h-9" />
-                      )}
+                      {m.audioUrl && <VoiceNotePlayer src={m.audioUrl} mine={mine} />}
                       {m.text && <p className="leading-relaxed">{m.text}</p>}
                     </div>
                     <div className="flex items-center gap-1.5 mt-1 text-[11px] text-slate-400 tabular-nums">

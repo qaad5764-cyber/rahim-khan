@@ -4,6 +4,7 @@ import {
   Camera,
   CheckCircle2,
   ShieldAlert,
+  Store,
   Trash2,
   UserCheck,
   UserX,
@@ -17,6 +18,7 @@ import type {
 } from '../types/social';
 import { SafeImage } from './BrandAndMedia';
 import { FlutterGuideView } from './FlutterGuideView';
+import { PlayStoreLaunchView } from './PlayStoreLaunchView';
 
 interface ProfileViewProps {
   currentUser: UserProfile;
@@ -36,6 +38,13 @@ export function ProfileView({
   const [location, setLocation] = useState(currentUser.location);
   const [privacy, setPrivacy] = useState(currentUser.privacy);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setName(currentUser.name);
+    setBio(currentUser.bio);
+    setLocation(currentUser.location);
+    setPrivacy(currentUser.privacy);
+  }, [currentUser.id, currentUser.name, currentUser.bio, currentUser.location, currentUser.privacy]);
 
   const myPosts = posts.filter((p) => p.authorId === currentUser.id);
 
@@ -242,27 +251,57 @@ export function ProfileView({
 
 interface NotificationsViewProps {
   notifications: NotificationItem[];
+  onOpenProfile: (userId: string) => void;
   onRefresh: () => Promise<void>;
 }
 
-export function NotificationsView({ notifications, onRefresh }: NotificationsViewProps) {
+export function NotificationsView({
+  notifications,
+  onOpenProfile,
+  onRefresh,
+}: NotificationsViewProps) {
+  const [notifPerm, setNotifPerm] = useState<NotificationPermission>(
+    typeof Notification !== 'undefined' ? Notification.permission : 'default'
+  );
+
+  async function enableAlerts() {
+    if (typeof Notification === 'undefined') return;
+    try {
+      const perm = await Notification.requestPermission();
+      setNotifPerm(perm);
+    } catch {
+      // ignore
+    }
+  }
+
   return (
     <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Bell className="w-4 h-4 text-teal-700 dark:text-teal-400" />
           <h2 className="font-display text-base font-bold">Notifications</h2>
         </div>
-        <button
-          type="button"
-          onClick={async () => {
-            await api.markAllNotificationsRead();
-            await onRefresh();
-          }}
-          className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold"
-        >
-          Mark All Read
-        </button>
+        <div className="flex items-center gap-2">
+          {typeof Notification !== 'undefined' && notifPerm !== 'granted' && (
+            <button
+              type="button"
+              onClick={enableAlerts}
+              className="min-h-[36px] px-3 rounded-lg bg-teal-700 text-white text-xs font-semibold"
+            >
+              Enable Phone Alerts
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={async () => {
+              await api.markAllNotificationsRead();
+              await onRefresh();
+            }}
+            className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+          >
+            Mark All Read
+          </button>
+        </div>
       </div>
 
       {notifications.length === 0 ? (
@@ -270,9 +309,11 @@ export function NotificationsView({ notifications, onRefresh }: NotificationsVie
       ) : (
         <div className="divide-y divide-slate-100 dark:divide-slate-800">
           {notifications.map((n) => (
-            <div
+            <button
               key={n.id}
-              className={`py-3 px-2 rounded-xl flex items-center justify-between gap-3 ${
+              type="button"
+              onClick={() => onOpenProfile(n.actorId)}
+              className={`w-full py-3 px-2 rounded-xl flex items-center justify-between gap-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors ${
                 n.read ? 'opacity-75' : 'bg-teal-50/40 dark:bg-teal-950/20'
               }`}
             >
@@ -291,7 +332,7 @@ export function NotificationsView({ notifications, onRefresh }: NotificationsVie
               <span className="text-xs text-slate-400 tabular-nums shrink-0">
                 {formatRelativeTime(n.createdAt)}
               </span>
-            </div>
+            </button>
           ))}
         </div>
       )}
@@ -323,7 +364,7 @@ export function AdminDashboardView({
     reports: ReportItem[];
     posts: PostItem[];
   } | null>(null);
-  const [adminSubTab, setAdminSubTab] = useState<'moderation' | 'database'>('moderation');
+  const [adminSubTab, setAdminSubTab] = useState<'moderation' | 'playstore' | 'database'>('moderation');
   const [error, setError] = useState('');
 
   async function loadAdmin() {
@@ -370,7 +411,7 @@ export function AdminDashboardView({
   return (
     <div className="space-y-6">
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
           <button
             type="button"
             onClick={() => setAdminSubTab('moderation')}
@@ -381,6 +422,18 @@ export function AdminDashboardView({
             }`}
           >
             Moderation &amp; Users
+          </button>
+          <button
+            type="button"
+            onClick={() => setAdminSubTab('playstore')}
+            className={`min-h-[36px] px-3.5 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5 ${
+              adminSubTab === 'playstore'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            <Store className="w-3.5 h-3.5" />
+            <span>Play Store &amp; APK</span>
           </button>
           <button
             type="button"
@@ -399,7 +452,9 @@ export function AdminDashboardView({
         </span>
       </div>
 
-      {adminSubTab === 'database' ? (
+      {adminSubTab === 'playstore' ? (
+        <PlayStoreLaunchView currentUser={currentUser} onNotify={onNotify} />
+      ) : adminSubTab === 'database' ? (
         <FlutterGuideView />
       ) : (
         <>

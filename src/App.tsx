@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
   Check,
@@ -9,8 +9,10 @@ import {
   Moon,
   Phone,
   PlayCircle,
+  Search,
   Share2,
   Shield,
+  Store,
   Sun,
   User,
   Users,
@@ -19,6 +21,7 @@ import {
 import { AuthScreen } from './components/AuthScreen';
 import { BrandLogo, SafeImage } from './components/BrandAndMedia';
 import { FeedView } from './components/FeedView';
+import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { MessagesView } from './components/MessagesView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import {
@@ -28,13 +31,31 @@ import {
   PeopleView,
   type WebRtcSignalEvent,
 } from './components/PeopleAndCallsView';
+import { PlayStoreLaunchView } from './components/PlayStoreLaunchView';
 import {
   AdminDashboardView,
   NotificationsView,
   ProfileView,
 } from './components/ProfileAndAdminView';
 import { ShortsView } from './components/ShortsView';
-import { api, formatRelativeTime, getStoredToken, setStoredToken } from './lib/api';
+import { UserProfileView } from './components/UserProfileView';
+import {
+  api,
+  ApiError,
+  formatRelativeTime,
+  getStoredToken,
+  getStoredUser,
+  setStoredToken,
+  setStoredUser,
+} from './lib/api';
+import { initGlobalMediaExclusiveSync, pauseAllNonCallMedia } from './lib/mediaPlayerSync';
+import {
+  connectRealtimeWs,
+  disconnectRealtimeWs,
+  subscribeRealtimeWs,
+  unlockSharedAudioContext,
+} from './lib/realtimeWs';
+import { clearVaultSession, loadVaultSession, saveVaultSession } from './lib/sessionVault';
 import type {
   AuthSession,
   CallLogItem,
@@ -54,9 +75,51 @@ type ActiveTab =
   | 'calls'
   | 'notifications'
   | 'profile'
+  | 'user_profile'
+  | 'playstore'
   | 'admin';
 
+function readInitialDeepLink(): {
+  tab: ActiveTab;
+  searchOpen: boolean;
+  userId: string | null;
+} {
+  if (typeof window === 'undefined') {
+    return { tab: 'feed', searchOpen: false, userId: null };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const rawTab = params.get('tab');
+  const allowedTabs: ActiveTab[] = [
+    'feed',
+    'shorts',
+    'messages',
+    'people',
+    'calls',
+    'notifications',
+    'profile',
+    'playstore',
+    'admin',
+  ];
+  const targetUser = params.get('user');
+  const openSearch = params.get('search') === '1';
+
+  if (params.has('tab') || params.has('search') || params.has('user')) {
+    try {
+      window.history.replaceState({}, '', window.location.pathname);
+    } catch {
+      // ignore history error
+    }
+  }
+
+  if (targetUser) {
+    return { tab: 'user_profile', searchOpen: false, userId: targetUser };
+  }
+  const tab = allowedTabs.includes(rawTab as ActiveTab) ? (rawTab as ActiveTab) : 'feed';
+  return { tab, searchOpen: openSearch, userId: null };
+}
+
 export default function App() {
+  const initialDeepLinkRef = useRef(readInitialDeepLink());
   const [isDark, setIsDark] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('ruk_theme');
@@ -68,9 +131,20 @@ export default function App() {
     }
   });
 
-  const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
-  const [booting, setBooting] = useState(true);
-  const [activeTab, setActiveTab] = useState<ActiveTab>('feed');
+  const [currentUser, setCurrentUserState] = useState<UserProfile | null>(() => getStoredUser());
+  const setCurrentUser = useCallback((next: UserProfile | null) => {
+    setCurrentUserState(next);
+    setStoredUser(next);
+  }, []);
+  const [booting, setBooting] = useState(() => !getStoredUser());
+  const [activeTab, setActiveTab] = useState<ActiveTab>(initialDeepLinkRef.current.tab);
+  const [returnTab, setReturnTab] = useState<ActiveTab>('feed');
+  const [viewedUserId, setViewedUserId] = useState<string | null>(initialDeepLinkRef.current.userId);
+  const [searchOpen, setSearchOpen] = useState(initialDeepLinkRef.current.searchOpen);
+  const [headerSearchInput, setHeaderSearchInput] = useState('');
+  const [externalFeedQuery, setExternalFeedQuery] = useState('');
+  const [focusedShortId, setFocusedShortId] = useState<string | null>(null);
+  const [initialChatUserId, setInitialChatUserId] = useState<string | null>(null);
 
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [posts, setPosts] = useState<PostItem[]>([]);
@@ -93,7 +167,12 @@ export default function App() {
     type: 'audio' | 'video';
     offer: RTCSessionDescriptionInit;
   } | null>(null);
-  const [latestSignal, setLatestSignal] = useState<WebRtcSignalEvent | null>(null);
+  const [signalsByCall, setSignalsByCall] = useState<Record<string, WebRtcSignalEvent[]>>({});
+  const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
+  const lastSignalSeqRef = useRef(0);
+  const seenSignalSeqsRef = useRef<Set<number>>(new Set());
+  const usersCountRef = useRef(0);
+  usersCountRef.current = users.length;
   const [showShareModal, setShowShareModal] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
   const [toast, setToast] = useState<string>('');
@@ -157,11 +236,19 @@ export default function App() {
   }, [copyShareUrl]);
 
   const refreshAll = useCallback(async () => {
-    if (!getStoredToken()) return;
     try {
-      const [meRes, usersRes, postsRes, storiesRes, shortsRes, reqRes, notifRes, callsRes] =
-        await Promise.all([
-          api.me(),
+      const meRes = await api.me();
+      const activeToken = meRes.token || getStoredToken();
+      if (meRes.token && !getStoredToken()) {
+        setStoredToken(meRes.token);
+      }
+      setCurrentUser(meRes.user);
+      if (activeToken) {
+        saveVaultSession(activeToken, meRes.user).catch(() => {});
+      }
+
+      const [usersRes, postsRes, storiesRes, shortsRes, reqRes, notifRes, callsRes] =
+        await Promise.allSettled([
           api.listUsers(),
           api.listPosts(),
           api.listStories(),
@@ -170,35 +257,123 @@ export default function App() {
           api.listNotifications(),
           api.listCalls(),
         ]);
-      setCurrentUser(meRes.user);
-      setUsers(usersRes.users);
-      setPosts(postsRes.posts);
-      setStories(storiesRes.stories);
-      setShorts(shortsRes.shorts);
-      setRequests(reqRes.requests);
-      setNotifications(notifRes.notifications);
-      setCalls(callsRes.calls);
-    } catch {
-      setStoredToken(null);
-      setCurrentUser(null);
+
+      if (usersRes.status === 'fulfilled') setUsers(usersRes.value.users);
+      if (postsRes.status === 'fulfilled') setPosts(postsRes.value.posts);
+      if (storiesRes.status === 'fulfilled') setStories(storiesRes.value.stories);
+      if (shortsRes.status === 'fulfilled') setShorts(shortsRes.value.shorts);
+      if (reqRes.status === 'fulfilled') setRequests(reqRes.value.requests);
+      if (notifRes.status === 'fulfilled') setNotifications(notifRes.value.notifications);
+      if (callsRes.status === 'fulfilled') setCalls(callsRes.value.calls);
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        setStoredToken(null);
+        setCurrentUser(null);
+        clearVaultSession().catch(() => {});
+      }
+    }
+  }, [setCurrentUser]);
+
+  useEffect(() => {
+    initGlobalMediaExclusiveSync();
+    async function hydrate() {
+      if (!getStoredToken() || !getStoredUser()) {
+        const vault = await loadVaultSession();
+        if (vault) {
+          setStoredToken(vault.token);
+          setCurrentUser(vault.user);
+        }
+      }
+      await refreshAll();
+      setBooting(false);
+    }
+    hydrate();
+  }, [refreshAll, setCurrentUser]);
+
+  const handleIncomingWebRtcSignal = useCallback((sig: WebRtcSignalEvent) => {
+    if (typeof sig.seq === 'number') {
+      if (seenSignalSeqsRef.current.has(sig.seq)) return;
+      seenSignalSeqsRef.current.add(sig.seq);
+      if (sig.seq > lastSignalSeqRef.current) {
+        lastSignalSeqRef.current = sig.seq;
+      }
+    }
+
+    if (sig.signalType === 'offer' && sig.payload) {
+      pauseAllNonCallMedia();
+      setIncomingCall({
+        callId: sig.callId,
+        caller: sig.fromUser,
+        type: sig.callType,
+        offer: sig.payload as RTCSessionDescriptionInit,
+      });
+      if (
+        typeof document !== 'undefined' &&
+        document.hidden &&
+        typeof Notification !== 'undefined' &&
+        Notification.permission === 'granted'
+      ) {
+        const title = `Incoming ${sig.callType === 'video' ? 'Video' : 'Voice'} Call`;
+        const options: NotificationOptions = {
+          body: `${sig.fromUser.name} is calling you on RAHIM ULLAH KHAN`,
+          icon: '/pwa-192x192.png',
+          tag: `call_${sig.callId}`,
+        };
+        if ('serviceWorker' in navigator) {
+          navigator.serviceWorker.ready
+            .then((reg) => reg.showNotification(title, options))
+            .catch(() => {
+              new Notification(title, options);
+            });
+        } else {
+          new Notification(title, options);
+        }
+      }
+    } else if (sig.signalType === 'hangup' || sig.signalType === 'decline') {
+      setIncomingCall((prev) => (prev && prev.callId === sig.callId ? null : prev));
+      setSignalsByCall((prev) => ({
+        ...prev,
+        [sig.callId]: [...(prev[sig.callId] || []), sig],
+      }));
+    } else {
+      setSignalsByCall((prev) => ({
+        ...prev,
+        [sig.callId]: [...(prev[sig.callId] || []), sig],
+      }));
     }
   }, []);
 
   useEffect(() => {
-    async function hydrate() {
-      if (getStoredToken()) {
-        await refreshAll();
-      }
-      setBooting(false);
-    }
-    hydrate();
-  }, [refreshAll]);
-
-  useEffect(() => {
     const token = getStoredToken();
-    if (!currentUser || !token) return;
+    if (!currentUser) {
+      disconnectRealtimeWs();
+      return;
+    }
 
-    const es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
+    if (token) {
+      connectRealtimeWs(token);
+    }
+
+    const unsubWs = subscribeRealtimeWs((packet) => {
+      if (packet.type === 'webrtc_signal' && packet.data) {
+        handleIncomingWebRtcSignal(packet.data as WebRtcSignalEvent);
+      } else if (
+        packet.type === 'presence_update' &&
+        packet.data &&
+        Array.isArray((packet.data as { onlineUserIds?: string[] }).onlineUserIds)
+      ) {
+        setOnlineUserIds((packet.data as { onlineUserIds: string[] }).onlineUserIds);
+      } else if (
+        packet.type === 'feed_update' ||
+        packet.type === 'notification' ||
+        packet.type === 'chat_message'
+      ) {
+        refreshAll();
+      }
+    });
+
+    const esUrl = token ? `/api/events?token=${encodeURIComponent(token)}` : '/api/events';
+    const es = new EventSource(esUrl);
     es.addEventListener('feed_update', () => {
       refreshAll();
     });
@@ -211,50 +386,132 @@ export default function App() {
     es.addEventListener('webrtc_signal', (ev) => {
       try {
         const sig = JSON.parse((ev as MessageEvent).data) as WebRtcSignalEvent;
-        if (sig.signalType === 'offer' && sig.payload) {
-          setIncomingCall({
-            callId: sig.callId,
-            caller: sig.fromUser,
-            type: sig.callType,
-            offer: sig.payload as RTCSessionDescriptionInit,
-          });
-        } else {
-          setLatestSignal(sig);
-        }
+        handleIncomingWebRtcSignal(sig);
       } catch {
         // ignore malformed signal
       }
     });
 
-    return () => es.close();
-  }, [currentUser?.id, refreshAll]);
+    return () => {
+      unsubWs();
+      es.close();
+    };
+  }, [currentUser?.id, refreshAll, handleIncomingWebRtcSignal]);
+
+  useEffect(() => {
+    if (!currentUser) return;
+    let cancelled = false;
+    async function pollSignals() {
+      try {
+        const res = await api.pollWebRtcSignals(lastSignalSeqRef.current);
+        if (cancelled) return;
+        setOnlineUserIds(res.onlineUserIds || []);
+        if (
+          typeof res.usersCount === 'number' &&
+          usersCountRef.current > 0 &&
+          res.usersCount !== usersCountRef.current
+        ) {
+          refreshAll();
+        }
+        for (const sig of res.signals) {
+          handleIncomingWebRtcSignal(sig);
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }
+    pollSignals();
+    const intervalMs = activeCall || incomingCall ? 700 : 4000;
+    const timer = setInterval(pollSignals, intervalMs);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [currentUser?.id, activeCall, incomingCall, handleIncomingWebRtcSignal, refreshAll]);
+
+  useEffect(() => {
+    if (!currentUser) return;
+    if (
+      activeTab === 'people' ||
+      activeTab === 'calls' ||
+      activeTab === 'messages' ||
+      activeTab === 'feed'
+    ) {
+      refreshAll();
+    }
+  }, [activeTab, currentUser?.id, refreshAll]);
 
   function startOutgoingCall(peer: UserProfile, type: 'audio' | 'video') {
+    pauseAllNonCallMedia();
+    unlockSharedAudioContext();
     const callId = `call_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     setActiveCall({ callId, peer, type, isCaller: true });
+  }
+
+  function openUserProfile(userId: string) {
+    if (!userId) return;
+    if (currentUser && userId === currentUser.id) {
+      setViewedUserId(null);
+      setActiveTab('profile');
+    } else {
+      if (activeTab !== 'user_profile') {
+        setReturnTab(activeTab);
+      }
+      setViewedUserId(userId);
+      setActiveTab('user_profile');
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function openDirectChat(userId: string) {
+    setInitialChatUserId(userId);
+    setActiveTab('messages');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function openShortById(shortId: string) {
+    setFocusedShortId(shortId);
+    setActiveTab('shorts');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
   function handleAuthSuccess(session: AuthSession) {
     setStoredToken(session.token);
     setCurrentUser(session.user);
+    saveVaultSession(session.token, session.user).catch(() => {});
+    connectRealtimeWs(session.token);
     refreshAll();
   }
 
   function handleLogout() {
+    api.logout().catch(() => {});
+    disconnectRealtimeWs();
+    clearVaultSession().catch(() => {});
     setStoredToken(null);
     setCurrentUser(null);
+    setActiveCall(null);
+    setIncomingCall(null);
+    setSignalsByCall({});
+    lastSignalSeqRef.current = 0;
+    seenSignalSeqsRef.current.clear();
     setActiveTab('feed');
   }
 
   async function handleEndCall(durationSec: number) {
     if (!activeCall) return;
+    const endedCall = activeCall;
+    setActiveCall(null);
+    setSignalsByCall((prev) => {
+      const next = { ...prev };
+      delete next[endedCall.callId];
+      return next;
+    });
     await api.logCall({
-      calleeId: activeCall.peer.id,
-      callType: activeCall.type,
+      calleeId: endedCall.peer.id,
+      callType: endedCall.type,
       status: 'completed',
       durationSec,
     });
-    setActiveCall(null);
     await refreshAll();
     showToast(`Call ended (${durationSec}s logged to history).`);
   }
@@ -283,27 +540,48 @@ export default function App() {
     (r) => r.toUserId === currentUser.id && r.status === 'pending'
   ).length;
 
-  const isWideWorkspace = activeTab === 'messages' || activeTab === 'admin';
+  const isWideWorkspace =
+    activeTab === 'messages' || activeTab === 'admin' || activeTab === 'playstore';
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 pb-20 lg:pb-10">
-      {/* Strict 3-Zone Top Bar Contract */}
+      {/* Top Bar with Global Search */}
       <header className="sticky top-0 z-30 h-14 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
-        <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-8">
+        <div className="max-w-7xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-3 sm:gap-5">
           {/* Zone 1: Single-line Brand Wordmark */}
           <button
             type="button"
-            onClick={() => setActiveTab('feed')}
-            className="flex items-center gap-2.5 whitespace-nowrap shrink-0 text-left"
+            onClick={() => {
+              setViewedUserId(null);
+              setActiveTab('feed');
+            }}
+            className="flex items-center gap-2 whitespace-nowrap shrink-0 text-left"
           >
-            <BrandLogo size={30} />
-            <span className="font-display text-sm sm:text-base font-extrabold tracking-tight">
+            <BrandLogo size={28} />
+            <span className="font-display text-sm sm:text-base font-extrabold tracking-tight hidden sm:inline">
               RAHIM ULLAH KHAN
             </span>
           </button>
 
+          {/* Global Cross-Platform Search Bar */}
+          <div className="relative flex-1 max-w-xs sm:max-w-sm">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="search"
+              value={headerSearchInput}
+              onFocus={() => setSearchOpen(true)}
+              onChange={(e) => {
+                setHeaderSearchInput(e.target.value);
+                setSearchOpen(true);
+              }}
+              placeholder="Search IDs, people, posts, videos..."
+              aria-label="Global search"
+              className="w-full min-h-[38px] pl-9 pr-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-800/80 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-teal-600"
+            />
+          </div>
+
           {/* Zone 2: 5 concise single-line social nav links */}
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
+          <nav className="hidden lg:flex items-center gap-5 text-sm font-medium">
             {(
               [
                 { id: 'feed', label: 'Feed' },
@@ -318,7 +596,10 @@ export default function App() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => {
+                    setViewedUserId(null);
+                    setActiveTab(item.id);
+                  }}
                   className={`py-4 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                     active
                       ? 'border-teal-700 dark:border-teal-400 text-teal-800 dark:text-teal-300 font-semibold'
@@ -336,10 +617,11 @@ export default function App() {
             <button
               type="button"
               onClick={handleShareApp}
-              className="min-h-[38px] px-4 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              className="min-h-[38px] px-3 sm:px-4 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
             >
               <Share2 className="w-3.5 h-3.5" />
-              <span>Invite Friends</span>
+              <span className="hidden sm:inline">Invite Friends</span>
+              <span className="sm:hidden">Invite</span>
             </button>
           </div>
         </div>
@@ -352,7 +634,10 @@ export default function App() {
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-4">
             <button
               type="button"
-              onClick={() => setActiveTab('profile')}
+              onClick={() => {
+                setViewedUserId(null);
+                setActiveTab('profile');
+              }}
               className="w-full flex items-center gap-3 text-left"
             >
               <SafeImage
@@ -395,6 +680,7 @@ export default function App() {
                   icon: Bell,
                 },
                 { id: 'profile', label: 'My Profile', icon: User },
+                { id: 'playstore', label: 'Play Store & APK', icon: Store },
                 ...(currentUser.role === 'admin'
                   ? ([{ id: 'admin', label: 'Admin Dashboard', icon: Shield }] as const)
                   : []),
@@ -406,7 +692,10 @@ export default function App() {
                 <button
                   key={nav.id}
                   type="button"
-                  onClick={() => setActiveTab(nav.id)}
+                  onClick={() => {
+                    setViewedUserId(null);
+                    setActiveTab(nav.id);
+                  }}
                   className={`w-full min-h-[42px] px-3 rounded-xl text-sm font-medium flex items-center gap-3 transition-colors ${
                     active
                       ? 'bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300 font-semibold'
@@ -446,6 +735,7 @@ export default function App() {
             [
               { id: 'calls', label: 'Calls' },
               { id: 'notifications', label: unreadNotifs > 0 ? `Alerts (${unreadNotifs})` : 'Alerts' },
+              { id: 'playstore', label: 'Play Store' },
               ...(currentUser.role === 'admin' ? ([{ id: 'admin', label: 'Admin' }] as const) : []),
             ] as { id: ActiveTab; label: string }[]
           ).map((item) => (
@@ -462,7 +752,7 @@ export default function App() {
               {item.label}
             </button>
           ))}
-          <PWAInstallButton compact />
+          <PWAInstallButton compact onOpenPlayStoreHub={() => setActiveTab('playstore')} />
           <button
             type="button"
             onClick={() => setIsDark((v) => !v)}
@@ -486,6 +776,8 @@ export default function App() {
               currentUser={currentUser}
               posts={posts}
               stories={stories}
+              externalSearchQuery={externalFeedQuery}
+              onOpenProfile={openUserProfile}
               onRefresh={refreshAll}
               onUserUpdated={setCurrentUser}
               onNotify={showToast}
@@ -495,6 +787,8 @@ export default function App() {
             <ShortsView
               currentUser={currentUser}
               shorts={shorts}
+              focusedShortId={focusedShortId}
+              onOpenProfile={openUserProfile}
               onRefresh={refreshAll}
               onUserUpdated={setCurrentUser}
               onNotify={showToast}
@@ -504,6 +798,9 @@ export default function App() {
             <MessagesView
               currentUser={currentUser}
               users={users}
+              initialChatUserId={initialChatUserId}
+              onClearInitialChat={() => setInitialChatUserId(null)}
+              onOpenProfile={openUserProfile}
               onStartCall={startOutgoingCall}
               onUserUpdated={setCurrentUser}
               onNotify={showToast}
@@ -514,6 +811,9 @@ export default function App() {
               currentUser={currentUser}
               users={users}
               requests={requests}
+              onlineUserIds={onlineUserIds}
+              onOpenProfile={openUserProfile}
+              onOpenChat={openDirectChat}
               onRefresh={refreshAll}
               onUserUpdated={setCurrentUser}
               onStartCall={startOutgoingCall}
@@ -525,11 +825,17 @@ export default function App() {
               currentUser={currentUser}
               users={users}
               calls={calls}
+              onlineUserIds={onlineUserIds}
+              onOpenProfile={openUserProfile}
               onStartCall={startOutgoingCall}
             />
           )}
           {activeTab === 'notifications' && (
-            <NotificationsView notifications={notifications} onRefresh={refreshAll} />
+            <NotificationsView
+              notifications={notifications}
+              onOpenProfile={openUserProfile}
+              onRefresh={refreshAll}
+            />
           )}
           {activeTab === 'profile' && (
             <ProfileView
@@ -538,6 +844,48 @@ export default function App() {
               onUserUpdated={setCurrentUser}
               onNotify={showToast}
             />
+          )}
+          {activeTab === 'user_profile' && (() => {
+            const viewedUser = users.find((u) => u.id === viewedUserId);
+            if (!viewedUser) {
+              return (
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center space-y-3">
+                  <p className="text-sm text-slate-500">User profile could not be found.</p>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab(returnTab === 'user_profile' ? 'feed' : returnTab)}
+                    className="min-h-[38px] px-4 rounded-xl bg-teal-700 text-white text-xs font-semibold"
+                  >
+                    Go Back
+                  </button>
+                </div>
+              );
+            }
+            return (
+              <UserProfileView
+                profileUser={viewedUser}
+                currentUser={currentUser}
+                allUsers={users}
+                posts={posts}
+                shorts={shorts}
+                requests={requests}
+                onlineUserIds={onlineUserIds}
+                onBack={() => {
+                  setViewedUserId(null);
+                  setActiveTab(returnTab === 'user_profile' ? 'feed' : returnTab);
+                }}
+                onRefresh={refreshAll}
+                onUserUpdated={setCurrentUser}
+                onOpenProfile={openUserProfile}
+                onStartCall={startOutgoingCall}
+                onOpenChat={openDirectChat}
+                onOpenShort={openShortById}
+                onNotify={showToast}
+              />
+            );
+          })()}
+          {activeTab === 'playstore' && (
+            <PlayStoreLaunchView currentUser={currentUser} onNotify={showToast} />
           )}
           {activeTab === 'admin' && currentUser.role === 'admin' && (
             <AdminDashboardView
@@ -567,7 +915,12 @@ export default function App() {
               ) : (
                 <div className="space-y-3">
                   {notifications.slice(0, 4).map((n) => (
-                    <div key={n.id} className="flex items-start gap-2.5 text-xs">
+                    <button
+                      key={n.id}
+                      type="button"
+                      onClick={() => openUserProfile(n.actorId)}
+                      className="w-full flex items-start gap-2.5 text-xs text-left hover:opacity-80"
+                    >
                       <SafeImage
                         src={n.actorAvatar}
                         alt={n.actorName}
@@ -583,7 +936,7 @@ export default function App() {
                           {formatRelativeTime(n.createdAt)}
                         </p>
                       </div>
-                    </div>
+                    </button>
                   ))}
                 </div>
               )}
@@ -595,36 +948,67 @@ export default function App() {
                 {users
                   .filter((u) => u.id !== currentUser.id)
                   .slice(0, 3)
-                  .map((u) => (
-                    <div key={u.id} className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <SafeImage
-                          src={u.avatarUrl}
-                          alt={u.name}
-                          variant="avatar"
-                          fallbackLabel={u.name}
-                          className="w-8 h-8 rounded-full object-cover shrink-0"
-                        />
-                        <span className="text-xs font-medium truncate">{u.name}</span>
+                  .map((u) => {
+                    const isOnline = onlineUserIds.includes(u.id);
+                    return (
+                      <div key={u.id} className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => openUserProfile(u.id)}
+                          className="flex items-center gap-2 min-w-0 text-left hover:text-teal-700 dark:hover:text-teal-400"
+                        >
+                          <div className="relative shrink-0">
+                            <SafeImage
+                              src={u.avatarUrl}
+                              alt={u.name}
+                              variant="avatar"
+                              fallbackLabel={u.name}
+                              className="w-8 h-8 rounded-full object-cover"
+                            />
+                            {isOnline && (
+                              <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-white dark:ring-slate-900" />
+                            )}
+                          </div>
+                          <span className="text-xs font-medium truncate">{u.name}</span>
+                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => startOutgoingCall(u, 'audio')}
+                            aria-label={`Voice call ${u.name}`}
+                            className="min-h-[32px] px-2 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-teal-700 hover:text-white text-[11px] font-semibold transition-colors"
+                          >
+                            Voice
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => startOutgoingCall(u, 'video')}
+                            aria-label={`Video call ${u.name}`}
+                            className="min-h-[32px] px-2 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-[11px] font-semibold transition-colors"
+                          >
+                            Video
+                          </button>
+                        </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => startOutgoingCall(u, 'video')}
-                        className="min-h-[32px] px-2.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-teal-700 hover:text-white text-[11px] font-semibold transition-colors whitespace-nowrap"
-                      >
-                        Call
-                      </button>
-                    </div>
-                  ))}
+                    );
+                  })}
               </div>
             </div>
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-2.5">
-              <h2 className="font-display text-sm font-bold">Install &amp; Share App</h2>
+              <h2 className="font-display text-sm font-bold">Mobile App &amp; Play Store</h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                Apne phone par app ka logo install karein ya doston ko invite karein.
+                Phone par install karein, Play Store .AAB/.APK banayein ya doston ko invite karein.
               </p>
               <div className="flex flex-col gap-2">
-                <PWAInstallButton />
+                <PWAInstallButton onOpenPlayStoreHub={() => setActiveTab('playstore')} />
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('playstore')}
+                  className="w-full min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Store className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                  <span>Play Store Launch Hub</span>
+                </button>
                 <button
                   type="button"
                   onClick={handleShareApp}
@@ -639,31 +1023,41 @@ export default function App() {
         )}
       </main>
 
-      {/* Mobile Bottom Tab Bar (56px height -> total sticky <= 15% of viewport) */}
-      <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 items-center">
+      {/* Mobile Bottom Tab Bar (Native Android/Play Store feel with safe-area padding & unread badges) */}
+      <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 min-h-[56px] pb-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 items-center">
         {(
           [
-            { id: 'feed', label: 'Feed', icon: Home },
-            { id: 'shorts', label: 'Shorts', icon: PlayCircle },
-            { id: 'messages', label: 'Chat', icon: MessageCircle },
-            { id: 'people', label: 'People', icon: Users },
-            { id: 'profile', label: 'Profile', icon: User },
-          ] as { id: ActiveTab; label: string; icon: React.ComponentType<{ className?: string }> }[]
+            { id: 'feed', label: 'Feed', icon: Home, badge: 0 },
+            { id: 'shorts', label: 'Shorts', icon: PlayCircle, badge: 0 },
+            { id: 'messages', label: 'Chat', icon: MessageCircle, badge: 0 },
+            { id: 'people', label: 'People', icon: Users, badge: incomingRequests },
+            { id: 'profile', label: 'Profile', icon: User, badge: unreadNotifs },
+          ] as { id: ActiveTab; label: string; icon: React.ComponentType<{ className?: string }>; badge: number }[]
         ).map((tab) => {
           const Icon = tab.icon;
           const active = activeTab === tab.id;
           return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveTab(tab.id)}
-              className={`h-full flex flex-col items-center justify-center gap-0.5 ${
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => {
+                  setViewedUserId(null);
+                  setActiveTab(tab.id);
+                }}
+                className={`h-14 flex flex-col items-center justify-center gap-0.5 relative ${
                 active
                   ? 'text-teal-700 dark:text-teal-400 font-semibold'
                   : 'text-slate-500 dark:text-slate-400'
               }`}
             >
-              <Icon className="w-5 h-5" />
+              <div className="relative">
+                <Icon className="w-5 h-5" />
+                {tab.badge > 0 && (
+                  <span className="absolute -top-1.5 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-red-600 text-white text-[9px] font-bold flex items-center justify-center tabular-nums">
+                    {tab.badge > 9 ? '9+' : tab.badge}
+                  </span>
+                )}
+              </div>
               <span className="text-[10px] tracking-tight">{tab.label}</span>
             </button>
           );
@@ -674,11 +1068,11 @@ export default function App() {
         <IncomingCallModal
           caller={incomingCall.caller}
           callType={incomingCall.type}
-          onAccept={() => {
+          onAccept={(mode) => {
             setActiveCall({
               callId: incomingCall.callId,
               peer: incomingCall.caller,
-              type: incomingCall.type,
+              type: mode || incomingCall.type,
               isCaller: false,
               incomingOffer: incomingCall.offer,
             });
@@ -698,6 +1092,28 @@ export default function App() {
         />
       )}
 
+      <GlobalSearchModal
+        isOpen={searchOpen}
+        initialQuery={headerSearchInput}
+        currentUser={currentUser}
+        users={users}
+        posts={posts}
+        shorts={shorts}
+        onlineUserIds={onlineUserIds}
+        onClose={() => {
+          setSearchOpen(false);
+          setHeaderSearchInput('');
+        }}
+        onOpenProfile={openUserProfile}
+        onStartCall={startOutgoingCall}
+        onOpenChat={openDirectChat}
+        onOpenShort={openShortById}
+        onOpenFeedSearch={(q) => {
+          setExternalFeedQuery(q);
+          setActiveTab('feed');
+        }}
+      />
+
       {activeCall && (
         <ActiveCallModal
           callId={activeCall.callId}
@@ -705,7 +1121,7 @@ export default function App() {
           callType={activeCall.type}
           isCaller={activeCall.isCaller}
           incomingOffer={activeCall.incomingOffer}
-          latestSignal={latestSignal}
+          signalsForCall={signalsByCall[activeCall.callId] || []}
           onEnd={handleEndCall}
         />
       )}

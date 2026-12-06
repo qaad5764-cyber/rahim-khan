@@ -19,6 +19,8 @@ import { SafeImage } from './BrandAndMedia';
 interface ShortsViewProps {
   currentUser: UserProfile;
   shorts: ShortVideoItem[];
+  focusedShortId?: string | null;
+  onOpenProfile: (userId: string) => void;
   onRefresh: () => Promise<void>;
   onUserUpdated: (user: UserProfile) => void;
   onNotify: (msg: string) => void;
@@ -27,6 +29,8 @@ interface ShortsViewProps {
 export function ShortsView({
   currentUser,
   shorts,
+  focusedShortId,
+  onOpenProfile,
   onRefresh,
   onUserUpdated,
   onNotify,
@@ -36,8 +40,19 @@ export function ShortsView({
   const [showUpload, setShowUpload] = useState(false);
   const [title, setTitle] = useState('');
   const [videoUrl, setVideoUrl] = useState('');
+  const [uploadingVideo, setUploadingVideo] = useState(false);
   const [commentMap, setCommentMap] = useState<Record<string, string>>({});
   const [playingId, setPlayingId] = useState<string | null>(null);
+  const [touchStartY, setTouchStartY] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!focusedShortId) return;
+    const idx = shorts.findIndex((s) => s.id === focusedShortId);
+    if (idx >= 0) {
+      setViewMode('stage');
+      setActiveIndex(idx);
+    }
+  }, [focusedShortId, shorts]);
 
   useEffect(() => {
     if (activeIndex >= shorts.length && shorts.length > 0) {
@@ -145,9 +160,11 @@ export function ShortsView({
           <label className="block border border-dashed border-slate-300 dark:border-slate-700 rounded-xl p-5 text-center cursor-pointer hover:border-teal-600">
             <Video className="w-5 h-5 mx-auto mb-1.5 text-teal-700 dark:text-teal-400" />
             <span className="text-xs text-slate-600 dark:text-slate-300">
-              {videoUrl
-                ? 'Video file uploaded and ready'
-                : 'Select MP4 / WebM short clip (optional for preview)'}
+              {uploadingVideo
+                ? 'Uploading video...'
+                : videoUrl
+                  ? 'Video file uploaded and ready'
+                  : 'Select MP4 / WebM short clip (up to 10 MB)'}
             </span>
             <input
               type="file"
@@ -155,9 +172,19 @@ export function ShortsView({
               className="hidden"
               onChange={async (e) => {
                 const f = e.target.files?.[0];
-                if (f) {
+                if (!f) return;
+                if (f.size > 10 * 1024 * 1024) {
+                  onNotify('Please select a video smaller than 10 MB.');
+                  return;
+                }
+                setUploadingVideo(true);
+                try {
                   const uploaded = await api.uploadMedia(f);
                   setVideoUrl(uploaded.url);
+                } catch (err) {
+                  onNotify(err instanceof Error ? err.message : 'Video upload failed.');
+                } finally {
+                  setUploadingVideo(false);
                 }
               }}
             />
@@ -172,9 +199,10 @@ export function ShortsView({
             </button>
             <button
               type="submit"
-              className="min-h-[40px] px-4 rounded-xl bg-teal-700 text-white text-xs font-semibold"
+              disabled={uploadingVideo}
+              className="min-h-[40px] px-4 rounded-xl bg-teal-700 disabled:opacity-60 text-white text-xs font-semibold"
             >
-              Publish Short
+              {uploadingVideo ? 'Uploading...' : 'Publish Short'}
             </button>
           </div>
         </form>
@@ -187,15 +215,29 @@ export function ShortsView({
       ) : viewMode === 'stage' && currentShort ? (
         <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
           {/* Vertical Video Player Stage */}
-          <div className="md:col-span-7 relative rounded-2xl overflow-hidden bg-slate-950 border border-slate-800 h-[540px]">
+          <div
+            onTouchStart={(e) => setTouchStartY(e.touches[0]?.clientY ?? null)}
+            onTouchEnd={(e) => {
+              if (touchStartY === null) return;
+              const endY = e.changedTouches[0]?.clientY ?? touchStartY;
+              const delta = touchStartY - endY;
+              if (delta > 45) setActiveIndex((i) => Math.min(shorts.length - 1, i + 1));
+              else if (delta < -45) setActiveIndex((i) => Math.max(0, i - 1));
+              setTouchStartY(null);
+            }}
+            className="md:col-span-7 relative rounded-2xl overflow-hidden bg-slate-950 border border-slate-800 h-[540px]"
+          >
             {currentShort.videoUrl ? (
               <video
                 key={currentShort.id}
                 src={currentShort.videoUrl}
+                poster={currentShort.posterUrl}
                 controls
                 autoPlay
+                muted
                 loop
                 playsInline
+                preload="auto"
                 className="w-full h-full object-cover"
               />
             ) : (
@@ -229,7 +271,11 @@ export function ShortsView({
 
             {/* Overlay Bottom Caption & Creator */}
             <div className="absolute bottom-4 left-4 right-16 text-white space-y-2 pointer-events-none">
-              <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onOpenProfile(currentShort.authorId)}
+                className="flex items-center gap-2 text-left pointer-events-auto"
+              >
                 <SafeImage
                   src={currentShort.authorAvatar}
                   alt={currentShort.authorName}
@@ -238,12 +284,12 @@ export function ShortsView({
                   className="w-9 h-9 rounded-full object-cover ring-2 ring-white/60"
                 />
                 <div>
-                  <p className="text-xs font-bold">{currentShort.authorName}</p>
+                  <p className="text-xs font-bold hover:underline">{currentShort.authorName}</p>
                   <p className="text-[11px] text-slate-300">
                     @{currentShort.authorUsername} · {currentShort.durationSec}s
                   </p>
                 </div>
-              </div>
+              </button>
               <p className="text-sm font-medium line-clamp-2">{currentShort.title}</p>
             </div>
 
@@ -392,7 +438,14 @@ export function ShortsView({
               >
                 <div className="relative h-72 bg-slate-950">
                   {short.videoUrl ? (
-                    <video src={short.videoUrl} controls className="w-full h-full object-cover" />
+                    <video
+                      src={short.videoUrl}
+                      poster={short.posterUrl}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      className="w-full h-full object-cover"
+                    />
                   ) : (
                     <>
                       <SafeImage
@@ -417,17 +470,29 @@ export function ShortsView({
                     </>
                   )}
 
-                  <div className="absolute bottom-3 left-3 right-3 text-white pointer-events-none">
-                    <p className="text-sm font-semibold line-clamp-2">{short.title}</p>
-                    <p className="text-xs text-slate-300 mt-1 tabular-nums">
-                      {short.durationSec}s · {formatRelativeTime(short.createdAt)}
-                    </p>
-                  </div>
+                  {!short.videoUrl && (
+                    <div className="absolute bottom-3 left-3 right-3 text-white pointer-events-none">
+                      <p className="text-sm font-semibold line-clamp-2">{short.title}</p>
+                      <p className="text-xs text-slate-300 mt-1 tabular-nums">
+                        {short.durationSec}s · {formatRelativeTime(short.createdAt)}
+                      </p>
+                    </div>
+                  )}
                 </div>
+
+                {short.videoUrl && (
+                  <div className="px-4 pt-3">
+                    <p className="text-sm font-semibold line-clamp-1">{short.title}</p>
+                  </div>
+                )}
 
                 <div className="p-4 space-y-3 flex-1 flex flex-col justify-between">
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => onOpenProfile(short.authorId)}
+                      className="flex items-center gap-2.5 min-w-0 text-left group"
+                    >
                       <SafeImage
                         src={short.authorAvatar}
                         alt={short.authorName}
@@ -436,12 +501,14 @@ export function ShortsView({
                         className="w-8 h-8 rounded-full object-cover shrink-0"
                       />
                       <div className="min-w-0">
-                        <p className="text-xs font-bold truncate">{short.authorName}</p>
+                        <p className="text-xs font-bold truncate group-hover:text-teal-700 dark:group-hover:text-teal-400">
+                          {short.authorName}
+                        </p>
                         <p className="text-[11px] text-slate-500 truncate">
                           @{short.authorUsername}
                         </p>
                       </div>
-                    </div>
+                    </button>
                     {short.authorId !== currentUser.id && (
                       <button
                         type="button"

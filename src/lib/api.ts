@@ -13,6 +13,16 @@ import type {
 } from '../types/social';
 
 const TOKEN_KEY = 'ruk_session_token';
+const USER_KEY = 'ruk_cached_user';
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
 
 export function getStoredToken(): string | null {
   try {
@@ -31,6 +41,26 @@ export function setStoredToken(token: string | null): void {
   }
 }
 
+export function getStoredUser(): UserProfile | null {
+  try {
+    const raw = localStorage.getItem(USER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as UserProfile;
+    return parsed && typeof parsed.id === 'string' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredUser(user: UserProfile | null): void {
+  try {
+    if (user) localStorage.setItem(USER_KEY, JSON.stringify(user));
+    else localStorage.removeItem(USER_KEY);
+  } catch {
+    // ignore storage restriction
+  }
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getStoredToken();
   const headers: Record<string, string> = {
@@ -40,10 +70,10 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(path, { ...options, headers, credentials: 'same-origin' });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error((data && data.error) || `Request failed (${res.status})`);
+    throw new ApiError((data && data.error) || `Request failed (${res.status})`, res.status);
   }
   return data as T;
 }
@@ -63,6 +93,8 @@ export const api = {
   demoLogin: (role: 'admin' | 'member' = 'admin') =>
     request<AuthSession>('/api/auth/demo-login', { method: 'POST', body: JSON.stringify({ role }) }),
 
+  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+
   resetRequest: (email: string) =>
     request<{ message: string; verificationCode: string }>('/api/auth/reset-request', {
       method: 'POST',
@@ -75,7 +107,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  me: () => request<{ user: UserProfile }>('/api/auth/me'),
+  me: () => request<{ user: UserProfile; token?: string }>('/api/auth/me'),
 
   updateProfile: (payload: Partial<UserProfile>) =>
     request<{ user: UserProfile }>('/api/users/me', {
@@ -272,7 +304,51 @@ export const api = {
     callType: 'audio' | 'video';
     payload?: unknown;
   }) =>
-    request<{ delivered: boolean }>('/api/webrtc/signal', {
+    request<{ delivered: boolean; peerOnline: boolean }>('/api/webrtc/signal', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  pollWebRtcSignals: (since: number) =>
+    request<{
+      signals: Array<{
+        seq: number;
+        callId: string;
+        signalType: 'offer' | 'answer' | 'ice' | 'hangup' | 'decline';
+        callType: 'audio' | 'video';
+        fromUser: UserProfile;
+        payload?: unknown;
+      }>;
+      onlineUserIds: string[];
+      usersCount?: number;
+    }>(`/api/webrtc/poll?since=${since}`),
+
+  getTwaConfig: () =>
+    request<{
+      config: {
+        appName: string;
+        packageName: string;
+        sha256Fingerprints: string[];
+        supportEmail: string;
+        updatedAt: number;
+      };
+    }>('/api/twa-config'),
+
+  saveTwaConfig: (payload: {
+    appName: string;
+    packageName: string;
+    sha256Fingerprints: string[];
+    supportEmail: string;
+  }) =>
+    request<{
+      config: {
+        appName: string;
+        packageName: string;
+        sha256Fingerprints: string[];
+        supportEmail: string;
+        updatedAt: number;
+      };
+    }>('/api/twa-config', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
